@@ -1,0 +1,17 @@
+receivers:
+  vmalert:
+    endpoint: 127.0.0.1:18428
+exporters:
+  otlp_http/vm:
+    metrics_endpoint: http://127.0.0.1:8428/opentelemetry/v1/metrics
+    compression: none
+    sending_queue:
+      enabled: false
+service:
+  telemetry:
+    metrics:
+      level: none
+  pipelines:
+    metrics:
+      receivers: [vmalert]
+      exporters: [otlp_http/vm]

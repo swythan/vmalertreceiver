@@ -1,0 +1,4 @@
+# VictoriaMetrics ingestion relabeling for this OTel scope only.
+- action: labeldrop
+  if: '{scope.name="vmalertreceiver"}'
+  regex: 'scope\.(name|version)'

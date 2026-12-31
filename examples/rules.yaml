@@ -1,0 +1,12 @@
+groups:
+  - name: roundtrip
+    interval: 1m
+    rules:
+      - record: service:probe:avg
+        expr: vector(42.5)
+        labels:
+          job: demo
+          instance: node-a
+          region: west
+      - record: aggregate_result
+        expr: vector(7)
