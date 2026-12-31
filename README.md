@@ -19,8 +19,8 @@ go run go.opentelemetry.io/collector/cmd/builder@v0.167.0 --config builder.yaml
 The included manifest builds a minimal Collector with the receiver, the file
 and environment configuration providers and the OTLP HTTP exporter. For your own distribution,
 copy the receiver entry and set `path` to this checkout relative to the directory
-where you run Builder. The local module name `example.com/vmalertreceiver` is
-a placeholder. Change it in go.mod and builder.yaml before publishing.
+where you run Builder. The local path lets you build from this checkout before
+publishing a tagged release.
 
 ## Run
 

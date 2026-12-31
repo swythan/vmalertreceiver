@@ -1,9 +1,9 @@
 dist:
   name: otelcol-vmalert
   output_path: ./_build
-  module: example.com/otelcol-vmalert
+  module: github.com/swythan/vmalertreceiver/cmd/otelcol-vmalert
 receivers:
-  - gomod: example.com/vmalertreceiver v0.0.0
+  - gomod: github.com/swythan/vmalertreceiver v0.0.0
     path: .
 exporters:
   - gomod: go.opentelemetry.io/collector/exporter/otlphttpexporter v0.167.0

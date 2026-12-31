@@ -1,4 +1,4 @@
-module example.com/vmalertreceiver
+module github.com/swythan/vmalertreceiver
 
 go 1.26.7
 
