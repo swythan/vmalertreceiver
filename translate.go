@@ -11,46 +11,91 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 )
 
-// translate validates the whole batch before it can reach the pipeline.
-func translate(wr *prompb.WriteRequest) (pmetric.Metrics, error) {
-	md := pmetric.NewMetrics()
-	scope := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
-	scope.Scope().SetName("vmalertreceiver")
-	gauges := make(map[string]pmetric.NumberDataPointSlice)
+// preflight checks the whole batch before allocating OTLP points. A replay
+// repeats each series' labels on every point, even when the input is small.
+func preflight(wr *prompb.WriteRequest, cfg *Config) (map[string]int, error) {
+	points, attributes, bytesLeft := cfg.MaxPoints, cfg.MaxAttributes, cfg.MaxAttributeBytes
+	counts := make(map[string]int)
+	seen := make(map[string]struct{})
 	for j := range wr.Timeseries {
 		ts := &wr.Timeseries[j]
 		if len(ts.Histograms) > 0 || len(ts.Exemplars) > 0 {
-			return md, errors.New("only scalar vmalert results are supported")
+			return nil, errors.New("only scalar vmalert results are supported")
 		}
-		labels := make(map[string]string, len(ts.Labels))
+		n := len(ts.Samples)
+		if n > points || len(ts.Labels) > cfg.MaxLabelsPerSeries {
+			return nil, errTooLarge
+		}
+		points -= n
+		clear(seen)
+		name := ""
 		for _, l := range ts.Labels {
 			if l.Name == "" || !utf8.ValidString(l.Name) || !utf8.ValidString(l.Value) {
-				return md, errors.New("invalid label")
+				return nil, errors.New("invalid label")
 			}
-			if _, ok := labels[l.Name]; ok {
-				return md, errors.New("duplicate label")
+			if _, ok := seen[l.Name]; ok {
+				return nil, errors.New("duplicate label")
 			}
-			labels[l.Name] = l.Value
+			seen[l.Name] = struct{}{}
+			if l.Name == "__name__" {
+				name = l.Value
+				continue
+			}
+			// Check the quotient first so multiplication cannot overflow.
+			width := int64(len(l.Name)) + int64(len(l.Value))
+			if n > attributes || int64(n) > bytesLeft/width {
+				return nil, errTooLarge
+			}
+			attributes -= n
+			bytesLeft -= int64(n) * width
 		}
-		name := labels["__name__"]
 		if name == "" {
-			return md, errors.New("missing metric name")
+			return nil, errors.New("missing metric name")
 		}
-		delete(labels, "__name__")
+		for _, sample := range ts.Samples {
+			if sample.Timestamp < 0 || sample.Timestamp > math.MaxUint64/1000000 {
+				return nil, errors.New("timestamp outside OTLP range")
+			}
+		}
+		if n > 0 {
+			counts[name] += n
+		}
+	}
+	return counts, nil
+}
+
+func translate(wr *prompb.WriteRequest, cfg *Config) (pmetric.Metrics, error) {
+	counts, err := preflight(wr, cfg)
+	if err != nil {
+		return pmetric.Metrics{}, err
+	}
+	md := pmetric.NewMetrics()
+	scope := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
+	scope.Scope().SetName("vmalertreceiver")
+	scope.Metrics().EnsureCapacity(len(counts))
+	gauges := make(map[string]pmetric.NumberDataPointSlice, len(counts))
+	for j := range wr.Timeseries {
+		ts := &wr.Timeseries[j]
 		if len(ts.Samples) == 0 {
 			continue
+		}
+		var name string
+		for _, l := range ts.Labels {
+			if l.Name == "__name__" {
+				name = l.Value
+				break
+			}
 		}
 		points, ok := gauges[name]
 		if !ok {
 			m := scope.Metrics().AppendEmpty()
 			m.SetName(name)
 			points = m.SetEmptyGauge().DataPoints()
+			points.EnsureCapacity(counts[name])
 			gauges[name] = points
 		}
-		for _, sample := range ts.Samples {
-			if sample.Timestamp < 0 || sample.Timestamp > math.MaxUint64/1000000 {
-				return md, errors.New("timestamp outside OTLP range")
-			}
+		var first pcommon.Map
+		for idx, sample := range ts.Samples {
 			p := points.AppendEmpty()
 			p.SetTimestamp(pcommon.Timestamp(uint64(sample.Timestamp) * 1000000))
 			if value.IsStaleNaN(sample.Value) {
@@ -58,8 +103,17 @@ func translate(wr *prompb.WriteRequest) (pmetric.Metrics, error) {
 			} else {
 				p.SetDoubleValue(sample.Value)
 			}
-			for k, v := range labels {
-				p.Attributes().PutStr(k, v)
+			attrs := p.Attributes()
+			if idx > 0 {
+				first.CopyTo(attrs)
+				continue
+			}
+			first = attrs
+			attrs.EnsureCapacity(len(ts.Labels) - 1)
+			for _, l := range ts.Labels {
+				if l.Name != "__name__" {
+					attrs.PutStr(l.Name, l.Value)
+				}
 			}
 		}
 	}

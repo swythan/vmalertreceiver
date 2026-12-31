@@ -1,6 +1,7 @@
 package vmalertreceiver
 
 import (
+	"fmt"
 	"math"
 	"testing"
 
@@ -17,7 +18,7 @@ func TestRuleSeries(t *testing.T) {
 	a, b := series("ALERTS"), series("ALERTS")
 	a.Labels = append(a.Labels, prompb.Label{Name: "alertname", Value: "HighCPU"})
 	b.Labels = append(b.Labels, prompb.Label{Name: "alertname", Value: "LowDisk"})
-	md, err := translate(&prompb.WriteRequest{Timeseries: []prompb.TimeSeries{a, b, series("ALERTS_FOR_STATE"), series("total")}})
+	md, err := translate(&prompb.WriteRequest{Timeseries: []prompb.TimeSeries{a, b, series("ALERTS_FOR_STATE"), series("total")}}, NewFactory().CreateDefaultConfig().(*Config))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,9 +38,69 @@ func TestRuleSeries(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := series("test")
 			mutate(&s)
-			if _, err := translate(&prompb.WriteRequest{Timeseries: []prompb.TimeSeries{s}}); err == nil {
+			if _, err := translate(&prompb.WriteRequest{Timeseries: []prompb.TimeSeries{s}}, NewFactory().CreateDefaultConfig().(*Config)); err == nil {
 				t.Fatal("expected rejection")
 			}
 		})
+	}
+}
+
+func TestExpansionBudget(t *testing.T) {
+	series := prompb.TimeSeries{
+		Labels:  []prompb.Label{{Name: "__name__", Value: "rule"}, {Name: "a", Value: "bc"}, {Name: "x", Value: "y"}},
+		Samples: []prompb.Sample{{Timestamp: 1}, {Timestamp: 2}},
+	}
+	wr := &prompb.WriteRequest{Timeseries: []prompb.TimeSeries{series, series}}
+	cfg := NewFactory().CreateDefaultConfig().(*Config)
+	cfg.MaxPoints, cfg.MaxLabelsPerSeries, cfg.MaxAttributes, cfg.MaxAttributeBytes = 4, 3, 8, 20
+	md, err := translate(wr, cfg)
+	if err != nil || md.DataPointCount() != 4 {
+		t.Fatalf("at limits: %v", err)
+	}
+	points := md.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints()
+	points.At(0).Attributes().PutStr("a", "changed")
+	if v, ok := points.At(1).Attributes().Get("a"); !ok || v.Str() != "bc" {
+		t.Fatal("replayed points must have independent copies of their labels")
+	}
+	for name, lower := range map[string]func(*Config){
+		"points":     func(c *Config) { c.MaxPoints-- },
+		"labels":     func(c *Config) { c.MaxLabelsPerSeries-- },
+		"attributes": func(c *Config) { c.MaxAttributes-- },
+		"bytes":      func(c *Config) { c.MaxAttributeBytes-- },
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := *cfg
+			lower(&c)
+			if _, err := translate(wr, &c); err != errTooLarge {
+				t.Fatalf("got %v", err)
+			}
+		})
+	}
+}
+
+func replayBatch() *prompb.WriteRequest {
+	ts := prompb.TimeSeries{Labels: []prompb.Label{{Name: "__name__", Value: "rule"}}, Samples: make([]prompb.Sample, 1000)}
+	for j := range 100 {
+		ts.Labels = append(ts.Labels, prompb.Label{Name: fmt.Sprintf("label%d", j), Value: "test"})
+	}
+	return &prompb.WriteRequest{Timeseries: []prompb.TimeSeries{ts}}
+}
+
+func TestLargeReplay(t *testing.T) {
+	cfg := NewFactory().CreateDefaultConfig().(*Config)
+	cfg.MaxAttributes = 99999
+	if _, err := translate(replayBatch(), cfg); err != errTooLarge {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func BenchmarkReplay(b *testing.B) {
+	cfg := NewFactory().CreateDefaultConfig().(*Config)
+	wr := replayBatch()
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := translate(wr, cfg); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

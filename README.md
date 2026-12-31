@@ -64,9 +64,29 @@ the additional rule is unnecessary. Reserve these two labels for scope data.
 - The default endpoint is `localhost:8428`. Standard Collector HTTP server
   options apply. The default `max_request_body_size` is 33554432 bytes.
   `compression_algorithms` accepts zstd and snappy. Keep both enabled for fallback.
-- A successful write returns 204. Transient downstream failures return 503.
-  Avoid processors that change series identity or drop stale samples when
-  sending rule results back to VictoriaMetrics.
+- The following positive limits apply to each request before OTLP construction.
+  The receiver decodes the full protobuf first. Concurrent requests each get
+  their own budget. The byte counts measure payloads, so allow extra memory
+  for Go objects and downstream processing.
+
+| Setting | Default | What counts |
+| --- | ---: | --- |
+| `max_points` | 100000 | All scalar samples, including stale markers |
+| `max_labels_per_series` | 128 | Labels on one series, including `__name__` |
+| `max_attributes` | 500000 | All point attributes after repeating labels for each sample |
+| `max_attribute_bytes` | 33554432 | Total key and value bytes across those attributes |
+
+For example, 1,000 replay samples sharing 100 ordinary labels use 100,000
+attributes. Size these limits for the largest replay batch. Exceeding a
+limit rejects the whole request with HTTP 413. vmalert treats this as a
+permanent failure, so monitor rejected writes when tuning batch sizes.
+
+A successful write returns 204. Transient downstream failures return 503.
+Invalid series and permanent pipeline failures return 422. Malformed payloads
+return 400 and unsupported formats return 415. vmalert can switch future
+writes to Snappy after a 400 or 415 response to a Zstandard request.
+Avoid processors that change series identity or drop stale samples when
+sending rule results back to VictoriaMetrics.
 
 ## Integration tests
 
