@@ -19,6 +19,9 @@ import (
 	"go.opentelemetry.io/collector/consumer"
 	"go.opentelemetry.io/collector/consumer/consumererror"
 	"go.opentelemetry.io/collector/receiver"
+	"go.opentelemetry.io/collector/receiver/receiverhelper"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 )
 
 type Config struct {
@@ -64,6 +67,8 @@ type input struct {
 	next     consumer.Metrics
 	server   *http.Server
 	endpoint string
+	report   *receiverhelper.ObsReport
+	rejected metric.Int64Counter
 }
 
 func create(_ context.Context, set receiver.Settings, c component.Config, next consumer.Metrics) (receiver.Metrics, error) {
@@ -71,7 +76,19 @@ func create(_ context.Context, set receiver.Settings, c component.Config, next c
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	return &input{cfg: *cfg, set: set, next: next}, nil
+	report, err := receiverhelper.NewObsReport(receiverhelper.ObsReportSettings{
+		ReceiverID: set.ID, Transport: "http", ReceiverCreateSettings: set,
+	})
+	if err != nil {
+		return nil, err
+	}
+	rejected, err := set.MeterProvider.Meter("github.com/swythan/vmalertreceiver").Int64Counter(
+		"otelcol_receiver_vmalert_rejected_requests",
+		metric.WithDescription("Remote write requests rejected before delivery to the metrics pipeline."))
+	if err != nil {
+		return nil, err
+	}
+	return &input{cfg: *cfg, set: set, next: next, report: report, rejected: rejected}, nil
 }
 
 func (i *input) Start(ctx context.Context, h component.Host) error {
@@ -140,29 +157,44 @@ func readPayload(r *http.Request, encoding string, limit int64) ([]byte, error) 
 }
 
 func (i *input) write(w http.ResponseWriter, r *http.Request) {
+	ctx := i.report.StartMetricsOp(r.Context())
+	// Before translation there is no reliable OTLP point count. Record one
+	// rejection per request without decoding again or inventing a point count.
+	reject := func(message string, status int) {
+		reason := "invalid"
+		switch status {
+		case http.StatusRequestEntityTooLarge:
+			reason = "limit"
+		case http.StatusUnsupportedMediaType:
+			reason = "unsupported"
+		}
+		i.rejected.Add(ctx, 1, metric.WithAttributes(attribute.String("receiver", i.set.ID.String()), attribute.String("reason", reason)))
+		i.report.EndMetricsOp(ctx, "protobuf", 0, errors.New(message))
+		http.Error(w, message, status)
+	}
 	media, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || media != "application/x-protobuf" || (params["proto"] != "" && params["proto"] != "prometheus.WriteRequest") || strings.HasPrefix(r.Header.Get("X-Prometheus-Remote-Write-Version"), "2") {
-		http.Error(w, "expected vmalert or Prometheus v1 protobuf", 415)
+		reject("expected vmalert or Prometheus v1 protobuf", 415)
 		return
 	}
 	encoding := r.Header.Get("Content-Encoding")
 	if !slices.Contains(i.cfg.CompressionAlgorithms, encoding) {
-		http.Error(w, "unsupported remote write encoding", http.StatusUnsupportedMediaType)
+		reject("unsupported remote write encoding", http.StatusUnsupportedMediaType)
 		return
 	}
 	b, err := readPayload(r, encoding, i.cfg.MaxRequestBodySize)
 	if err != nil {
 		var sizeErr *http.MaxBytesError
 		if errors.As(err, &sizeErr) || errors.Is(err, errTooLarge) {
-			http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
+			reject("request too large", http.StatusRequestEntityTooLarge)
 			return
 		}
-		http.Error(w, "invalid compressed request", http.StatusBadRequest)
+		reject("invalid compressed request", http.StatusBadRequest)
 		return
 	}
 	var wr prompb.WriteRequest
 	if err := wr.Unmarshal(b); err != nil {
-		http.Error(w, "invalid WriteRequest", http.StatusBadRequest)
+		reject("invalid WriteRequest", http.StatusBadRequest)
 		return
 	}
 	md, err := translate(&wr, &i.cfg)
@@ -171,18 +203,21 @@ func (i *input) write(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, errTooLarge) {
 			status = http.StatusRequestEntityTooLarge
 		}
-		http.Error(w, err.Error(), status)
+		reject(err.Error(), status)
 		return
 	}
-	if md.DataPointCount() > 0 {
-		if err := i.next.ConsumeMetrics(r.Context(), md); err != nil {
-			status := http.StatusServiceUnavailable
-			if consumererror.IsPermanent(err) {
-				status = http.StatusUnprocessableEntity
-			}
-			http.Error(w, "metrics rejected by pipeline", status)
-			return
+	points := md.DataPointCount()
+	if points > 0 {
+		err = i.next.ConsumeMetrics(ctx, md)
+	}
+	i.report.EndMetricsOp(ctx, "protobuf", points, err)
+	if err != nil {
+		status := http.StatusServiceUnavailable
+		if consumererror.IsPermanent(err) {
+			status = http.StatusUnprocessableEntity
 		}
+		http.Error(w, "metrics rejected by pipeline", status)
+		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

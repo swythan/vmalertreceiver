@@ -88,6 +88,33 @@ writes to Snappy after a 400 or 415 response to a Zstandard request.
 Avoid processors that change series identity or drop stale samples when
 sending rule results back to VictoriaMetrics.
 
+## Receiver telemetry
+
+The example disables internal metrics for isolated tests. To observe the
+receiver locally, remove the `service.telemetry.metrics.level: none` override
+and use the Collector's default internal metrics endpoint. For example, run
+
+```sh
+curl -fsS http://127.0.0.1:8888/metrics | grep 'otelcol_receiver_.*receiver="vmalert"'
+```
+
+The standard receiver counters `otelcol_receiver_accepted_metric_points` and
+`otelcol_receiver_refused_metric_points` count points delivered successfully
+and points refused by the pipeline respectively. Counts are captured before
+processors can modify the batch. A successful handoff can precede storage
+when the pipeline uses a queue.
+
+Use `otelcol_receiver_vmalert_rejected_requests` for writes rejected before
+handoff. Each contributes one request and zero points. The `reason` label is
+`limit` for HTTP 413, `unsupported` for 415, or `invalid` for malformed
+payloads and invalid series. A downstream 422 or 503 contributes only to the
+standard pipeline telemetry. Prometheus may append `_total` to counters.
+
+With the optional `receiverhelper.newReceiverMetrics` feature gate enabled,
+the Collector also reports request outcomes and separates internal failures
+from downstream refusals. The reason counter breaks down pre-pipeline errors
+already included in those request outcomes. Avoid adding the two together.
+
 ## Integration tests
 
 On Linux or WSL, put `victoria-metrics-prod` and `vmalert-prod` on PATH and run
