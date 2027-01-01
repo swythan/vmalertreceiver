@@ -76,6 +76,21 @@ the additional rule is unnecessary. Reserve these two labels for scope data.
 | `max_attributes` | 500000 | All point attributes after repeating labels for each sample |
 | `max_attribute_bytes` | 33554432 | Total key and value bytes across those attributes |
 
+### Concurrent requests
+
+`max_concurrent_requests` defaults to 4 per receiver instance and accepts
+integers from 1 to 1024. Each write occupies a slot before the receiver reads
+the body and holds it until synchronous pipeline processing returns. A busy
+receiver immediately returns HTTP 503 so vmalert can retry. Watch for retries
+and full sender queues if the pipeline stays busy.
+
+At the default limits four simultaneous batches can contain up to 128 MiB
+of decoded protobuf payloads, 400,000 points and two million attributes.
+Compressed input, decompression buffers, decoded objects, OTLP data, exporter
+queues and other pipelines also use memory. These counts are per receiver
+instance. Budget for all instances in the process and measure peak memory
+with representative batches before increasing concurrency.
+
 For example, 1,000 replay samples sharing 100 ordinary labels use 100,000
 attributes. Size these limits for the largest replay batch. Exceeding a
 limit rejects the whole request with HTTP 413. vmalert treats this as a
@@ -106,7 +121,8 @@ when the pipeline uses a queue.
 
 Use `otelcol_receiver_vmalert_rejected_requests` for writes rejected before
 handoff. Each contributes one request and zero points. The `reason` label is
-`limit` for HTTP 413, `unsupported` for 415, or `invalid` for malformed
+`overloaded` for HTTP 503 at capacity, `limit` for 413, `unsupported` for 415,
+or `invalid` for malformed
 payloads and invalid series. A downstream 422 or 503 contributes only to the
 standard pipeline telemetry. Prometheus may append `_total` to counters.
 

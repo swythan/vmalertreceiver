@@ -81,6 +81,14 @@ func checkWriteTelemetry(t *testing.T) {
 		return snappy.Encode(nil, b)
 	}
 	send(batch(2), "snappy", 204)
+	in := rc.(*input)
+	for range cfg.MaxConcurrentRequests {
+		in.inFlight <- struct{}{}
+	}
+	send(batch(1), "snappy", 503)
+	for range cfg.MaxConcurrentRequests {
+		<-in.inFlight
+	}
 	send(batch(0), "gzip", 415)
 	send(batch(4), "snappy", 413)
 	send([]byte{255}, "snappy", 400)
@@ -118,8 +126,9 @@ func checkWriteTelemetry(t *testing.T) {
 		}
 	}
 	want := map[string]int64{"otelcol_receiver_accepted_metric_points": 2, "otelcol_receiver_refused_metric_points": 4, "limit": 1, "unsupported": 1, "invalid": 3}
+	want["overloaded"] = 1
 	if receiverhelper.NewReceiverMetricsGate.IsEnabled() {
-		want["otelcol_receiver_requests"] = 8
+		want["otelcol_receiver_requests"] = 9
 	}
 	if !maps.Equal(got, want) {
 		t.Fatalf("got %v want %v", got, want)

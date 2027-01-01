@@ -25,6 +25,7 @@ import (
 )
 
 type Config struct {
+	MaxConcurrentRequests   int   `mapstructure:"max_concurrent_requests"`
 	MaxPoints               int   `mapstructure:"max_points"`
 	MaxLabelsPerSeries      int   `mapstructure:"max_labels_per_series"`
 	MaxAttributes           int   `mapstructure:"max_attributes"`
@@ -39,11 +40,18 @@ func NewFactory() receiver.Factory {
 		s.NetAddr.Endpoint = "localhost:8428"
 		s.MaxRequestBodySize = 32 << 20
 		s.CompressionAlgorithms = []string{"zstd", "snappy"}
-		return &Config{ServerConfig: s, MaxPoints: 100_000, MaxLabelsPerSeries: 128, MaxAttributes: 500_000, MaxAttributeBytes: 32 << 20}
+		return &Config{
+			ServerConfig: s, MaxConcurrentRequests: 4,
+			MaxPoints: 100_000, MaxLabelsPerSeries: 128,
+			MaxAttributes: 500_000, MaxAttributeBytes: 32 << 20,
+		}
 	}, receiver.WithMetrics(create, component.StabilityLevelAlpha))
 }
 
 func (c *Config) Validate() error {
+	if c.MaxConcurrentRequests < 1 || c.MaxConcurrentRequests > 1024 {
+		return errors.New("max_concurrent_requests must be between 1 and 1024")
+	}
 	if c.MaxRequestBodySize < 1024 || c.MaxRequestBodySize > 1<<30 {
 		return errors.New("max_request_body_size must be between 1024 and 1073741824")
 	}
@@ -62,6 +70,7 @@ func (c *Config) Validate() error {
 }
 
 type input struct {
+	inFlight chan struct{}
 	cfg      Config
 	set      receiver.Settings
 	next     consumer.Metrics
@@ -88,7 +97,10 @@ func create(_ context.Context, set receiver.Settings, c component.Config, next c
 	if err != nil {
 		return nil, err
 	}
-	return &input{cfg: *cfg, set: set, next: next, report: report, rejected: rejected}, nil
+	return &input{
+		cfg: *cfg, set: set, next: next, report: report, rejected: rejected,
+		inFlight: make(chan struct{}, cfg.MaxConcurrentRequests),
+	}, nil
 }
 
 func (i *input) Start(ctx context.Context, h component.Host) error {
@@ -167,10 +179,21 @@ func (i *input) write(w http.ResponseWriter, r *http.Request) {
 			reason = "limit"
 		case http.StatusUnsupportedMediaType:
 			reason = "unsupported"
+		case http.StatusServiceUnavailable:
+			reason = "overloaded"
 		}
 		i.rejected.Add(ctx, 1, metric.WithAttributes(attribute.String("receiver", i.set.ID.String()), attribute.String("reason", reason)))
 		i.report.EndMetricsOp(ctx, "protobuf", 0, errors.New(message))
 		http.Error(w, message, status)
+	}
+	// Bound live batches through synchronous consumption. Waiting here would
+	// leave senders holding connections and compressed request bodies open.
+	select {
+	case i.inFlight <- struct{}{}:
+		defer func() { <-i.inFlight }()
+	default:
+		reject("receiver at capacity", http.StatusServiceUnavailable)
+		return
 	}
 	media, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || media != "application/x-protobuf" || (params["proto"] != "" && params["proto"] != "prometheus.WriteRequest") || strings.HasPrefix(r.Header.Get("X-Prometheus-Remote-Write-Version"), "2") {
