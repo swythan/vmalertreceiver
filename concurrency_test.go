@@ -36,7 +36,10 @@ func singleSlot(t *testing.T, consume func(context.Context, pmetric.Metrics) err
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeReq := prompb.WriteRequest{Timeseries: []prompb.TimeSeries{{Labels: []prompb.Label{{Name: "__name__", Value: "probe"}}, Samples: []prompb.Sample{{Value: 1}}}}}
+	writeReq := prompb.WriteRequest{Timeseries: []prompb.TimeSeries{{
+		Labels:  []prompb.Label{{Name: "__name__", Value: "probe"}},
+		Samples: []prompb.Sample{{Value: 1}},
+	}}}
 	body, err := writeReq.Marshal()
 	if err != nil {
 		t.Fatal(err)
@@ -151,7 +154,9 @@ func TestOverloadBeforeUploadCompletes(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := request(t.Context(), "http://"+in.endpoint, bytes.NewReader(body))
-	if _, err := fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/x-protobuf\r\nContent-Encoding: snappy\r\nContent-Length: %d\r\n\r\n%s", req.URL.Path, req.Host, len(body), body[:1]); err != nil {
+	if _, err := fmt.Fprintf(conn,
+		"POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/x-protobuf\r\nContent-Encoding: snappy\r\nContent-Length: %d\r\n\r\n%s",
+		req.URL.Path, req.Host, len(body), body[:1]); err != nil {
 		t.Fatal(err)
 	}
 	res, err := http.ReadResponse(bufio.NewReader(conn), req)

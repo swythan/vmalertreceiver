@@ -18,12 +18,16 @@ func TestRuleSeries(t *testing.T) {
 	highCPU, lowDisk := series("ALERTS"), series("ALERTS")
 	highCPU.Labels = append(highCPU.Labels, prompb.Label{Name: "alertname", Value: "HighCPU"})
 	lowDisk.Labels = append(lowDisk.Labels, prompb.Label{Name: "alertname", Value: "LowDisk"})
-	metrics, err := translate(&prompb.WriteRequest{Timeseries: []prompb.TimeSeries{highCPU, lowDisk, series("ALERTS_FOR_STATE"), series("total")}}, NewFactory().CreateDefaultConfig().(*Config))
+	metrics, err := translate(&prompb.WriteRequest{Timeseries: []prompb.TimeSeries{
+		highCPU, lowDisk, series("ALERTS_FOR_STATE"), series("total"),
+	}}, NewFactory().CreateDefaultConfig().(*Config))
 	if err != nil {
 		t.Fatal(err)
 	}
 	scopeMetrics := metrics.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics()
-	if scopeMetrics.Len() != 3 || scopeMetrics.At(0).Gauge().DataPoints().Len() != 2 || scopeMetrics.At(2).Gauge().DataPoints().At(0).Attributes().Len() != 0 {
+	if scopeMetrics.Len() != 3 ||
+		scopeMetrics.At(0).Gauge().DataPoints().Len() != 2 ||
+		scopeMetrics.At(2).Gauge().DataPoints().At(0).Attributes().Len() != 0 {
 		t.Fatal("expected two alert points, a state metric and an unlabeled gauge")
 	}
 
