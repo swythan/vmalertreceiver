@@ -134,4 +134,33 @@ Both scripts need unused local ports 8428, 18428 and 18429. Each starts two
 isolated single-node instances and the Collector, replays the same five-minute
 window directly and through OTLP, compares the exported samples, then stops
 its processes. Windows data and logs remain under the ignored `_build/test-*` directory.
-The replay covers recording rules. Unit tests cover alert series and stale flags.
+The replay covers recording rules.
+
+### Live alert lifecycle and staleness (Linux or WSL)
+
+Use the same binaries as the replay test, Go, and a locally built Collector.
+The integration test was verified with VictoriaMetrics and vmalert v1.159.0
+and Collector Builder v0.167.0. From the repository root run
+
+```sh
+go test -tags integration -count=1 -timeout 2m -v ./integration
+```
+
+The test uses fresh storage and dynamically chosen loopback ports. It starts
+one vmalert and VictoriaMetrics pair for direct writes and another pair for
+writes through the Collector and OTLP. Both evaluate the same time-limited
+rule for two instances at two-second intervals. Notifications go to vmalert's
+blackhole notifier. Allow about 35 seconds on an idle machine.
+
+After both stores show pending alerts, the test restarts both evaluators.
+It checks the restored flag and original activation time via the vmalert API,
+then queries VictoriaMetrics before and after firing and resolution. It checks
+the disappearance of the recording series and the stale markers for pending
+and firing ALERTS, ALERTS_FOR_STATE and the recording rule. A separate Snappy
+write injects ordinary and stale NaNs explicitly because instant queries
+filter ordinary NaNs. Only the stale marker should end the previous value's
+visibility. The test compares exported labels, timestamps and values across
+both paths after applying the scoped relabeling rule on the OTLP side.
+
+Set `COLLECTOR` to an absolute binary path to override the default. The test
+stops its child processes and keeps the logged temporary directory on failure.

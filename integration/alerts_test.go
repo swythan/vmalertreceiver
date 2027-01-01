@@ -1,0 +1,374 @@
+//go:build integration
+
+package integration
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/golang/snappy"
+	"github.com/prometheus/prometheus/model/value"
+	"github.com/prometheus/prometheus/prompb"
+)
+
+type server struct {
+	*exec.Cmd
+	done chan error
+}
+
+func (s *server) stop() {
+	if s.done != nil {
+		_ = s.Process.Signal(os.Interrupt)
+		select {
+		case <-s.done:
+		case <-time.After(8 * time.Second):
+			_ = s.Process.Kill()
+			<-s.done
+		}
+		s.done = nil
+	}
+}
+
+func start(t *testing.T, bin, logPath, addr string, args ...string) *server {
+	t.Helper()
+	log, err := os.Create(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	cmd := exec.Command(bin, args...)
+	cmd.Stdout, cmd.Stderr = log, log
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	s := &server{Cmd: cmd, done: make(chan error, 1)}
+	go func() { s.done <- cmd.Wait() }()
+	t.Cleanup(s.stop)
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
+		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if err == nil {
+			conn.Close()
+			return s
+		}
+		select {
+		case err := <-s.done:
+			s.done = nil
+			t.Fatalf("%s exited: %v. See %s", bin, err, logPath)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	t.Fatalf("timeout starting %s, see %s", bin, logPath)
+	return nil
+}
+
+var client = &http.Client{Timeout: 4 * time.Second}
+
+func get(t *testing.T, endpoint string) []byte {
+	t.Helper()
+	res, err := client.Get(endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	b, err := io.ReadAll(res.Body)
+	if err != nil || res.StatusCode != 200 {
+		t.Fatalf("%s: %v %d %s", endpoint, err, res.StatusCode, b)
+	}
+	return b
+}
+
+func flush(t *testing.T, store string) {
+	res, err := client.Post(store+"/internal/force_flush", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode/100 != 2 {
+		t.Fatal(res.Status)
+	}
+}
+
+func query(t *testing.T, base, expr string, at int64) map[string]string {
+	t.Helper()
+	q := url.Values{"query": {expr}, "time": {strconv.FormatInt(at, 10)}, "step": {"60s"}, "nocache": {"1"}}
+	var response struct {
+		Data struct {
+			Result []struct {
+				Metric map[string]string
+				Value  []any
+			}
+		}
+	}
+	b := get(t, base+"/api/v1/query?"+q.Encode())
+	if err := json.Unmarshal(b, &response); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, r := range response.Data.Result {
+		k := r.Metric["instance"]
+		if _, ok := got[k]; ok {
+			t.Fatalf("duplicate instance in %s: %s", expr, b)
+		}
+		got[k] = r.Value[1].(string)
+	}
+	return got
+}
+
+func checkQuery(t *testing.T, base, expr string, at int64, want map[string]string) {
+	t.Helper()
+	if got := query(t, base, expr, at); !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s %s at %d got %v want %v", base, expr, at, got, want)
+	}
+}
+
+type sample struct {
+	Labels    string
+	Timestamp int64
+	Value     string
+}
+
+func export(t *testing.T, base string) []sample {
+	q := url.Values{"match[]": {`{__name__=~"ALERTS|ALERTS_FOR_STATE|live:probe|nan_probe"}`}}
+	dec := json.NewDecoder(bytes.NewReader(get(t, base+"/api/v1/export?"+q.Encode())))
+	var rows []sample
+	for dec.More() {
+		var r struct {
+			Metric     map[string]string
+			Timestamps []int64
+			Values     []json.RawMessage
+		}
+		if err := dec.Decode(&r); err != nil {
+			t.Fatal(err)
+		}
+		labels, _ := json.Marshal(r.Metric)
+		for i, ts := range r.Timestamps {
+			rows = append(rows, sample{string(labels), ts, string(r.Values[i])})
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].Labels == rows[j].Labels {
+			return rows[i].Timestamp < rows[j].Timestamp
+		}
+		return rows[i].Labels < rows[j].Labels
+	})
+	return rows
+}
+
+// Ordinary NaNs disappear from PromQL expression results. Send the two IEEE
+// payloads explicitly through both remote write paths to test their distinction.
+func writeNaNs(t *testing.T, base string, at int64) {
+	var wr prompb.WriteRequest
+	for _, kind := range []string{"ordinary", "stale"} {
+		v := math.NaN()
+		if kind == "stale" {
+			v = math.Float64frombits(value.StaleNaN)
+		}
+		wr.Timeseries = append(wr.Timeseries, prompb.TimeSeries{
+			Labels:  []prompb.Label{{Name: "__name__", Value: "nan_probe"}, {Name: "instance", Value: kind}},
+			Samples: []prompb.Sample{{Timestamp: (at - 2) * 1000, Value: 9}, {Timestamp: at * 1000, Value: v}},
+		})
+	}
+	raw, err := wr.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest("POST", base+"/api/v1/write", bytes.NewReader(snappy.Encode(nil, raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/x-protobuf")
+	req.Header.Set("Content-Encoding", "snappy")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 204 {
+		t.Fatalf("NaN write returned %s", resp.Status)
+	}
+}
+
+func eventually(t *testing.T, until int64, desc string, check func() bool) {
+	t.Helper()
+	for time.Now().Unix() < until {
+		if check() {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func TestAlertRoundTrip(t *testing.T) {
+	work, err := os.MkdirTemp("", "vmalert-alerts-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Log("logs:", work)
+	t.Cleanup(func() {
+		if !t.Failed() {
+			if err := os.RemoveAll(work); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	config, err := os.ReadFile("../examples/collector.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Reserve independent loopback addresses while preparing configuration.
+	var sockets []net.Listener
+	var addrs []string
+	for range 5 {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sockets = append(sockets, ln)
+		addrs = append(addrs, ln.Addr().String())
+	}
+	for _, ln := range sockets {
+		ln.Close()
+	}
+	direct, via, collector := addrs[0], addrs[1], addrs[2]
+	for j, addr := range addrs[:2] {
+		args := []string{"-httpListenAddr=" + addr, "-storageDataPath=" + filepath.Join(work, fmt.Sprintf("db%d", j)), "-memory.allowedBytes=128MB", "-search.latencyOffset=0s", "-search.disableCache", "-inmemoryDataFlushInterval=1s"}
+		if j == 1 {
+			args = append(args, "-relabelConfig=../examples/relabel.yaml")
+		}
+		start(t, "victoria-metrics-prod", filepath.Join(work, fmt.Sprintf("vm%d.log", j)), addr, args...)
+	}
+	cfg := strings.NewReplacer("127.0.0.1:18428", collector, "127.0.0.1:8428", via).Replace(string(config))
+	path := filepath.Join(work, "collector.yaml")
+	if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	bin := os.Getenv("COLLECTOR")
+	if bin == "" {
+		bin = "../_build/otelcol-vmalert"
+	}
+	start(t, bin, filepath.Join(work, "collector.log"), collector, "--config="+path)
+	// Both evaluators see the same aligned window, including after restart.
+	// Leave time to flush, query both stores, then restart within the for period.
+	begin := time.Now().Unix()/2*2 + 8
+	fire, end := begin+16, begin+24
+	rules := fmt.Sprintf(`groups:
+- name: lifecycle
+  interval: 2s
+  rules:
+  - alert: ProbeDown
+    for: 16s
+    expr: &probe '(label_set(vector(1), "instance", "a") or label_set(vector(1), "instance", "b")) and on() ((vector(time()) >= %d) and (vector(time()) < %d))'
+    labels:
+      team: ops
+  - record: live:probe
+    expr: *probe
+    labels:
+      team: ops
+`, begin, end)
+	rulePath := filepath.Join(work, "rules.yaml")
+	if err := os.WriteFile(rulePath, []byte(rules), 0600); err != nil {
+		t.Fatal(err)
+	}
+	stores := []string{"http://" + direct, "http://" + via}
+	writes := []string{stores[0], "http://" + collector}
+	launch := func(j, iteration int) *server {
+		return start(t, "vmalert-prod", filepath.Join(work, fmt.Sprintf("alert%d-%d.log", j, iteration)), addrs[3+j],
+			"-httpListenAddr="+addrs[3+j], "-rule="+rulePath, "-datasource.url="+stores[j], "-remoteRead.url="+stores[j], "-remoteWrite.url="+writes[j], "-notifier.blackhole", "-rule.evalDelay=2s", "-remoteWrite.flushInterval=100ms")
+	}
+	alerts := []*server{launch(0, 0), launch(1, 0)}
+	both := map[string]string{"a": "1", "b": "1"}
+	active := strconv.FormatInt(begin, 10)
+	states := map[string]string{"a": active, "b": active}
+	for j, store := range stores {
+		writeNaNs(t, writes[j], begin-60)
+		eventually(t, begin+10, "persisted pending state on "+store, func() bool {
+			flush(t, store)
+			return reflect.DeepEqual(query(t, store, "ALERTS_FOR_STATE", begin), states) && reflect.DeepEqual(query(t, store, `ALERTS{alertstate="pending"}`, begin), both)
+		})
+	}
+	for _, a := range alerts {
+		a.stop()
+	}
+	for j := range stores {
+		alerts[j] = launch(j, 1)
+	}
+	for j, addr := range addrs[3:] {
+		eventually(t, fire+1, "restored pending alerts on "+addr, func() bool {
+			var response struct {
+				Data struct {
+					Alerts []struct {
+						Labels   map[string]string
+						ActiveAt time.Time
+						Restored bool
+						State    string
+					}
+				}
+			}
+			if err := json.Unmarshal(get(t, "http://"+addr+"/api/v1/alerts"), &response); err != nil {
+				t.Fatal(err)
+			}
+			instances := map[string]bool{}
+			for _, a := range response.Data.Alerts {
+				if !a.Restored || a.ActiveAt.Unix() != begin || a.State != "pending" {
+					return false
+				}
+				instances[a.Labels["instance"]] = true
+			}
+			return instances["a"] && instances["b"]
+		})
+		t.Log("restored both pending alerts", stores[j])
+	}
+	for _, store := range stores {
+		eventually(t, end+12, "recording and alert stale markers on "+store, func() bool {
+			flush(t, store)
+			return reflect.DeepEqual(query(t, store, "stale_samples_over_time(live:probe[2s])", end), both) && reflect.DeepEqual(query(t, store, "stale_samples_over_time(ALERTS_FOR_STATE[2s])", end), both)
+		})
+	}
+	for _, a := range alerts {
+		a.stop()
+	}
+	for _, store := range stores {
+		empty := map[string]string{}
+		for _, at := range []int64{begin, fire - 2, fire, end - 2, end} {
+			pending, firing, state, record := empty, empty, empty, empty
+			if at < end {
+				state, record = states, both
+				if at < fire {
+					pending = both
+				} else {
+					firing = both
+				}
+			}
+			checkQuery(t, store, `ALERTS{alertstate="pending"}`, at, pending)
+			checkQuery(t, store, `ALERTS{alertstate="firing"}`, at, firing)
+			checkQuery(t, store, "ALERTS_FOR_STATE", at, state)
+			checkQuery(t, store, "live:probe", at, record)
+		}
+		checkQuery(t, store, `stale_samples_over_time(ALERTS{alertstate="pending"}[2s])`, fire, both)
+		checkQuery(t, store, `stale_samples_over_time(ALERTS{alertstate="firing"}[2s])`, end, both)
+		checkQuery(t, store, "nan_probe", begin-62, map[string]string{"ordinary": "9", "stale": "9"})
+		checkQuery(t, store, "nan_probe", begin-60, map[string]string{"ordinary": "9"})
+		checkQuery(t, store, "stale_samples_over_time(nan_probe[5s])", begin-60, map[string]string{"ordinary": "0", "stale": "1"})
+	}
+	baseline, actual := export(t, stores[0]), export(t, stores[1])
+	if len(baseline) == 0 || !reflect.DeepEqual(baseline, actual) {
+		t.Fatalf("stored samples differ: direct %v via %v", baseline, actual)
+	}
+	t.Logf("matched %d stored samples", len(actual))
+}
