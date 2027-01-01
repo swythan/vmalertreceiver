@@ -1,10 +1,13 @@
 package vmalertreceiver
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -115,6 +118,41 @@ func TestConcurrentLimit(t *testing.T) {
 	}
 	if calls != 4 || len(in.inFlight) != 0 {
 		t.Fatalf("calls=%d active=%d", calls, len(in.inFlight))
+	}
+}
+
+func TestOverloadBeforeUploadCompletes(t *testing.T) {
+	in, body := singleSlot(t, func(context.Context, pmetric.Metrics) error {
+		return errors.New("unexpected delivery")
+	})
+	if err := in.Start(t.Context(), componenttest.NewNopHost()); err != nil {
+		t.Fatal(err)
+	}
+	defer in.Shutdown(context.Background())
+	in.inFlight <- struct{}{}
+	defer func() { <-in.inFlight }()
+
+	// Leave the connection open without sending the remaining bytes. A live
+	// HTTP/1 server can drain a small body before flushing response headers.
+	conn, err := net.DialTimeout("tcp", in.endpoint, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	req := request(t.Context(), "http://"+in.endpoint, bytes.NewReader(body))
+	if _, err := fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/x-protobuf\r\nContent-Encoding: snappy\r\nContent-Length: %d\r\n\r\n%s", req.URL.Path, req.Host, len(body), body[:1]); err != nil {
+		t.Fatal(err)
+	}
+	res, err := http.ReadResponse(bufio.NewReader(conn), req)
+	if err != nil {
+		t.Fatalf("waiting for overload response during partial upload: %v", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusServiceUnavailable || !res.Close {
+		t.Fatalf("got %s, close=%v", res.Status, res.Close)
 	}
 }
 

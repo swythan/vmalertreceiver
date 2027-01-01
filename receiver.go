@@ -192,6 +192,11 @@ func (i *input) write(w http.ResponseWriter, r *http.Request) {
 	case i.inFlight <- struct{}{}:
 		defer func() { <-i.inFlight }()
 	default:
+		// Otherwise net/http may drain an unfinished HTTP/1 upload before
+		// flushing the 503. HTTP/2 handles requests on independent streams.
+		if r.ProtoMajor == 1 {
+			w.Header().Set("Connection", "close")
+		}
 		reject("receiver at capacity", http.StatusServiceUnavailable)
 		return
 	}
