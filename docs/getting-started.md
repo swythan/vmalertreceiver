@@ -1,5 +1,17 @@
 # Build and run the Collector
 
+## Format and lint
+
+With Go 1.26.7 or newer and GNU Make on Linux or WSL, run these commands
+from the repository root. The first run downloads and builds the pinned
+golangci-lint release under `_build/tools/`.
+
+- `make fmt` rewrites Go files with gofmt and goimports.
+- `make lint` checks formatting and runs the standard linters, including
+  govet and staticcheck, with the integration build tag enabled.
+- `make check` runs lint and the unit tests. Run the [live tests](testing.md)
+  separately when the VictoriaMetrics binaries are available.
+
 ## Build
 
 Use Go 1.26.7 or newer. From this repository's root, run

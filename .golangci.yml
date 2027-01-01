@@ -1,0 +1,14 @@
+version: "2"
+
+run:
+  build-tags:
+    - integration
+  timeout: 5m
+
+linters:
+  default: standard
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
