@@ -77,7 +77,10 @@ func checkWriteTelemetry(t *testing.T) {
 		}
 	}
 	batch := func(sampleCount int) []byte {
-		writeReq := prompb.WriteRequest{Timeseries: []prompb.TimeSeries{{Labels: []prompb.Label{{Name: "__name__", Value: "probe"}}, Samples: make([]prompb.Sample, sampleCount)}}}
+		writeReq := prompb.WriteRequest{Timeseries: []prompb.TimeSeries{{
+			Labels:  []prompb.Label{{Name: "__name__", Value: "probe"}},
+			Samples: make([]prompb.Sample, sampleCount),
+		}}}
 		payload, err := writeReq.Marshal()
 		if err != nil {
 			t.Fatal(err)
@@ -129,7 +132,13 @@ func checkWriteTelemetry(t *testing.T) {
 			}
 		}
 	}
-	want := map[string]int64{"otelcol_receiver_accepted_metric_points": 2, "otelcol_receiver_refused_metric_points": 4, "limit": 1, "unsupported": 1, "invalid": 3}
+	want := map[string]int64{
+		"otelcol_receiver_accepted_metric_points": 2,
+		"otelcol_receiver_refused_metric_points":  4,
+		"limit":                                   1,
+		"unsupported":                             1,
+		"invalid":                                 3,
+	}
 	want["overloaded"] = 1
 	if receiverhelper.NewReceiverMetricsGate.IsEnabled() {
 		want["otelcol_receiver_requests"] = 9

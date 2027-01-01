@@ -275,7 +275,14 @@ func runLifecycle(t *testing.T, stagger time.Duration) {
 	}
 	direct, via, collector := addrs[0], addrs[1], addrs[2]
 	for j, addr := range addrs[:2] {
-		args := []string{"-httpListenAddr=" + addr, "-storageDataPath=" + filepath.Join(work, fmt.Sprintf("db%d", j)), "-memory.allowedBytes=128MB", "-search.latencyOffset=0s", "-search.disableCache", "-inmemoryDataFlushInterval=1s"}
+		args := []string{
+			"-httpListenAddr=" + addr,
+			"-storageDataPath=" + filepath.Join(work, fmt.Sprintf("db%d", j)),
+			"-memory.allowedBytes=128MB",
+			"-search.latencyOffset=0s",
+			"-search.disableCache",
+			"-inmemoryDataFlushInterval=1s",
+		}
 		if j == 1 {
 			args = append(args, "-relabelConfig=../examples/relabel.yaml")
 		}
@@ -320,7 +327,14 @@ func runLifecycle(t *testing.T, stagger time.Duration) {
 	writes := []string{stores[0], "http://" + collector}
 	launch := func(j, iteration int) *server {
 		return start(t, "vmalert-prod", filepath.Join(work, fmt.Sprintf("alert%d-%d.log", j, iteration)), addrs[3+j],
-			"-httpListenAddr="+addrs[3+j], "-rule="+rulePath, "-datasource.url="+stores[j], "-remoteRead.url="+stores[j], "-remoteWrite.url="+writes[j], "-notifier.blackhole", "-remoteWrite.concurrency=1", "-remoteWrite.flushInterval=100ms",
+			"-httpListenAddr="+addrs[3+j],
+			"-rule="+rulePath,
+			"-datasource.url="+stores[j],
+			"-remoteRead.url="+stores[j],
+			"-remoteWrite.url="+writes[j],
+			"-notifier.blackhole",
+			"-remoteWrite.concurrency=1",
+			"-remoteWrite.flushInterval=100ms",
 			"-group.maxStartDelay=10ms")
 	}
 	// Start both evaluators early enough in a tick to complete their first
@@ -334,7 +348,8 @@ func runLifecycle(t *testing.T, stagger time.Duration) {
 		writeNaNs(t, writes[j], begin-60)
 		eventually(t, begin+10, "persisted pending state on "+store, func() bool {
 			flush(t, store)
-			return reflect.DeepEqual(query(t, store, "ALERTS_FOR_STATE", begin), states) && reflect.DeepEqual(query(t, store, `ALERTS{alertstate="pending"}`, begin), both)
+			return reflect.DeepEqual(query(t, store, "ALERTS_FOR_STATE", begin), states) &&
+				reflect.DeepEqual(query(t, store, `ALERTS{alertstate="pending"}`, begin), both)
 		})
 	}
 	// Use the producers' evaluation history, independent of either write path.
@@ -407,7 +422,8 @@ func runLifecycle(t *testing.T, stagger time.Duration) {
 	for _, store := range stores {
 		eventually(t, end+12, "recording and alert stale markers on "+store, func() bool {
 			flush(t, store)
-			return reflect.DeepEqual(query(t, store, "stale_samples_over_time(live:probe[2s])", end), both) && reflect.DeepEqual(query(t, store, "stale_samples_over_time(ALERTS_FOR_STATE[2s])", end), both)
+			return reflect.DeepEqual(query(t, store, "stale_samples_over_time(live:probe[2s])", end), both) &&
+				reflect.DeepEqual(query(t, store, "stale_samples_over_time(ALERTS_FOR_STATE[2s])", end), both)
 		})
 	}
 	staggerObserved := false

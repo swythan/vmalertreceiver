@@ -56,6 +56,7 @@ func testHTTP(t *testing.T, encodings []string) {
 	cfg.MaxPoints = 3
 	cfg.MaxRequestBodySize = 4096
 	out := make(chan pmetric.Metrics, 10)
+
 	next, err := consumer.NewMetrics(func(_ context.Context, metrics pmetric.Metrics) error {
 		switch metrics.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Name() {
 		case "retry":
@@ -69,6 +70,7 @@ func testHTTP(t *testing.T, encodings []string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	rc, err := factory.CreateMetrics(t.Context(), receivertest.NewNopSettings(factory.Type()), cfg, next)
 	if err != nil {
 		t.Fatal(err)
@@ -81,6 +83,7 @@ func testHTTP(t *testing.T, encodings []string) {
 			t.Error(err)
 		}
 	}()
+
 	client := http.Client{Timeout: 5 * time.Second}
 	send := func(enc, typ string, data []byte, want int) {
 		t.Helper()
@@ -101,8 +104,21 @@ func testHTTP(t *testing.T, encodings []string) {
 			t.Fatalf("%s: status %d want %d", enc, resp.StatusCode, want)
 		}
 	}
+
 	const typ = "application/x-protobuf"
-	testSeries := prompb.TimeSeries{Labels: []prompb.Label{{Name: "__name__", Value: "job:rate5m"}, {Name: "job", Value: "test"}, {Name: "instance", Value: "a"}}, Samples: []prompb.Sample{{Timestamp: 1234, Value: 2.5}, {Timestamp: 5678, Value: math.Float64frombits(value.StaleNaN)}, {Timestamp: 9876, Value: math.NaN()}}}
+	testSeries := prompb.TimeSeries{
+		Labels: []prompb.Label{
+			{Name: "__name__", Value: "job:rate5m"},
+			{Name: "job", Value: "test"},
+			{Name: "instance", Value: "a"},
+		},
+		Samples: []prompb.Sample{
+			{Timestamp: 1234, Value: 2.5},
+			{Timestamp: 5678, Value: math.Float64frombits(value.StaleNaN)},
+			{Timestamp: 9876, Value: math.NaN()},
+		},
+	}
+
 	payload := func(series ...prompb.TimeSeries) []byte {
 		data, err := (&prompb.WriteRequest{Timeseries: series}).Marshal()
 		if err != nil {
@@ -110,6 +126,7 @@ func testHTTP(t *testing.T, encodings []string) {
 		}
 		return data
 	}
+
 	encoder, err := zstd.NewWriter(nil, zstd.WithWindowSize(4096))
 	if err != nil {
 		t.Fatal(err)
@@ -119,6 +136,7 @@ func testHTTP(t *testing.T, encodings []string) {
 			t.Error(err)
 		}
 	}()
+
 	raw := payload(testSeries)
 	for enc, data := range map[string][]byte{"zstd": encoder.EncodeAll(raw, nil), "snappy": snappy.Encode(nil, raw)} {
 		if !slices.Contains(encodings, enc) {
@@ -141,6 +159,7 @@ func testHTTP(t *testing.T, encodings []string) {
 			t.Fatal("no metrics")
 		}
 	}
+
 	for _, enc := range encodings {
 		encode := func(uncompressed []byte) []byte {
 			if enc == "snappy" {

@@ -41,9 +41,12 @@ func NewFactory() receiver.Factory {
 		serverCfg.MaxRequestBodySize = 32 << 20
 		serverCfg.CompressionAlgorithms = []string{"zstd", "snappy"}
 		return &Config{
-			ServerConfig: serverCfg, MaxConcurrentRequests: 4,
-			MaxPoints: 100_000, MaxLabelsPerSeries: 128,
-			MaxAttributes: 500_000, MaxAttributeBytes: 32 << 20,
+			ServerConfig:          serverCfg,
+			MaxConcurrentRequests: 4,
+			MaxPoints:             100_000,
+			MaxLabelsPerSeries:    128,
+			MaxAttributes:         500_000,
+			MaxAttributeBytes:     32 << 20,
 		}
 	}, receiver.WithMetrics(create, component.StabilityLevelAlpha))
 }
@@ -85,20 +88,29 @@ func create(_ context.Context, set receiver.Settings, c component.Config, next c
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+
 	report, err := receiverhelper.NewObsReport(receiverhelper.ObsReportSettings{
-		ReceiverID: set.ID, Transport: "http", ReceiverCreateSettings: set,
+		ReceiverID:             set.ID,
+		Transport:              "http",
+		ReceiverCreateSettings: set,
 	})
 	if err != nil {
 		return nil, err
 	}
+
 	rejected, err := set.MeterProvider.Meter("github.com/swythan/vmalertreceiver").Int64Counter(
 		"otelcol_receiver_vmalert_rejected_requests",
 		metric.WithDescription("Remote write requests rejected before delivery to the metrics pipeline."))
 	if err != nil {
 		return nil, err
 	}
+
 	return &input{
-		cfg: *cfg, set: set, next: next, report: report, rejected: rejected,
+		cfg:      *cfg,
+		set:      set,
+		next:     next,
+		report:   report,
+		rejected: rejected,
 		inFlight: make(chan struct{}, cfg.MaxConcurrentRequests),
 	}, nil
 }
@@ -108,19 +120,24 @@ func (in *input) Start(ctx context.Context, host component.Host) error {
 	// Keep confighttp's wire limit. Decode here because its middleware maps
 	// decoder failures to 400, which switches vmalert to Snappy permanently.
 	serverCfg.CompressionAlgorithms = []string{}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/v1/write", in.write)
+
 	ext := host.GetExtensions()
 	srv, err := serverCfg.ToServer(ctx, ext, in.set.TelemetrySettings, mux)
 	if err != nil {
 		return err
 	}
+
 	listener, err := serverCfg.ToListenerWithOptions(ctx, confighttp.WithExtensions(ext))
 	if err != nil {
 		return err
 	}
+
 	in.endpoint = listener.Addr().String()
 	in.server = srv
+
 	go func() {
 		if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			componentstatus.ReportStatus(host, componentstatus.NewFatalErrorEvent(err))
