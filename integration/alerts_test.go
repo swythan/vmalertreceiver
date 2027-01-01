@@ -291,14 +291,16 @@ func runLifecycle(t *testing.T, stagger time.Duration) {
 		bin = "../_build/otelcol-vmalert"
 	}
 	start(t, bin, filepath.Join(work, "collector.log"), collector, "--config="+path)
-	// Both evaluators see the same aligned window, including after restart.
+	// Let vmalert align every evaluation to the interval. An explicit
+	// eval_offset bypasses alignment after a wall-clock correction.
 	// Leave time to flush, query both stores, then restart within the for period.
 	begin := time.Now().Unix()/2*2 + 8
 	fire, end := begin+16, begin+24
 	rules := fmt.Sprintf(`groups:
 - name: lifecycle
   interval: 2s
-  eval_offset: 0s
+  eval_delay: 0s
+  eval_alignment: true
   rules:
   - alert: ProbeDown
     for: 16s
@@ -318,8 +320,12 @@ func runLifecycle(t *testing.T, stagger time.Duration) {
 	writes := []string{stores[0], "http://" + collector}
 	launch := func(j, iteration int) *server {
 		return start(t, "vmalert-prod", filepath.Join(work, fmt.Sprintf("alert%d-%d.log", j, iteration)), addrs[3+j],
-			"-httpListenAddr="+addrs[3+j], "-rule="+rulePath, "-datasource.url="+stores[j], "-remoteRead.url="+stores[j], "-remoteWrite.url="+writes[j], "-notifier.blackhole", "-remoteWrite.concurrency=1", "-remoteWrite.flushInterval=100ms")
+			"-httpListenAddr="+addrs[3+j], "-rule="+rulePath, "-datasource.url="+stores[j], "-remoteRead.url="+stores[j], "-remoteWrite.url="+writes[j], "-notifier.blackhole", "-remoteWrite.concurrency=1", "-remoteWrite.flushInterval=100ms",
+			"-group.maxStartDelay=10ms")
 	}
+	// Start both evaluators early enough in a tick to complete their first
+	// flush before the shutdown barrier, away from the clock boundary.
+	time.Sleep(time.Until(time.Unix(begin-4, 0).Add(500 * time.Millisecond)))
 	alerts := []*server{launch(0, 0), launch(1, 0)}
 	both := map[string]string{"a": "1", "b": "1"}
 	active := strconv.FormatInt(begin, 10)
@@ -335,17 +341,24 @@ func runLifecycle(t *testing.T, stagger time.Duration) {
 	var gaps [2]map[string]restartGap
 	eventually(t, begin+10, "both evaluators to finish the same pending tick", func() bool {
 		tick := time.Now().Truncate(2 * time.Second)
-		// Each pending evaluation writes three series for each instance.
-		want := fmt.Sprintf("vmalert_remotewrite_sent_rows_total %d", 6*((tick.Unix()-begin)/2+1))
 		for j, addr := range addrs[3:] {
-			if !strings.Contains(string(get(t, "http://"+addr+"/metrics")), "\n"+want+"\n") {
-				return false
-			}
-			gaps[j] = ruleHistory(t, addr, begin, fire)
-			for _, bounds := range gaps[j] {
+			gaps[j] = ruleHistory(t, addr, begin, fire, end)
+			rows := 0
+			for rule, bounds := range gaps[j] {
 				if bounds.lastBefore != tick.Unix() {
 					return false
 				}
+				// Two instances, each with one recording or two alert series.
+				for _, n := range bounds.evaluations {
+					rows += 2 * n
+					if rule == "ProbeDown" {
+						rows += 2 * n
+					}
+				}
+			}
+			want := fmt.Sprintf("vmalert_remotewrite_sent_rows_total %d", rows)
+			if !strings.Contains(string(get(t, "http://"+addr+"/metrics")), "\n"+want+"\n") {
+				return false
 			}
 		}
 		return time.Since(tick) < 1500*time.Millisecond
@@ -355,6 +368,10 @@ func runLifecycle(t *testing.T, stagger time.Duration) {
 		stopped.Go(func() { a.stop(t) })
 	}
 	stopped.Wait()
+	// Startup evaluates the current tick. Wait for the next one
+	// so a restarted evaluator cannot repeat the last persisted evaluation.
+	nextTick := time.Unix(gaps[0]["ProbeDown"].lastBefore+2, 0)
+	time.Sleep(time.Until(nextTick.Add(time.Second)))
 	for j := range stores {
 		if j == 1 && stagger > 0 {
 			time.Sleep(stagger)
@@ -393,10 +410,17 @@ func runLifecycle(t *testing.T, stagger time.Duration) {
 			return reflect.DeepEqual(query(t, store, "stale_samples_over_time(live:probe[2s])", end), both) && reflect.DeepEqual(query(t, store, "stale_samples_over_time(ALERTS_FOR_STATE[2s])", end), both)
 		})
 	}
+	staggerObserved := false
 	for j, addr := range addrs[3:] {
-		after := ruleHistory(t, addr, begin, fire)
+		after := ruleHistory(t, addr, begin, fire, end)
 		for rule, gap := range gaps[j] {
 			gap.firstAfter = after[rule].firstAfter
+			for at, n := range after[rule].evaluations {
+				gap.evaluations[at] = n
+			}
+			if j == 1 && gap.firstAfter > gaps[0][rule].firstAfter {
+				staggerObserved = true
+			}
 			if gap.lastBefore < begin || gap.firstAfter <= gap.lastBefore || gap.firstAfter >= fire {
 				t.Fatalf("invalid restart bounds for %s on %s: %+v", rule, addr, gap)
 			}
@@ -431,10 +455,10 @@ func runLifecycle(t *testing.T, stagger time.Duration) {
 		checkQuery(t, store, "stale_samples_over_time(nan_probe[5s])", begin-60, map[string]string{"ordinary": "0", "stale": "1"})
 	}
 	baseline, actual := export(t, stores[0]), export(t, stores[1])
-	if stagger > 0 && reflect.DeepEqual(gaps[0], gaps[1]) {
+	if stagger > 0 && !staggerObserved {
 		t.Fatal("stagger did not cross an evaluation boundary")
 	}
-	if err := compareSamples(baseline, actual, gaps, begin); err != nil {
+	if err := compareSamples(baseline, actual, gaps, begin, fire); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("verified %d direct and %d Collector samples", len(baseline), len(actual))

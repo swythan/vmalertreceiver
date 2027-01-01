@@ -53,9 +53,14 @@ For each rule, the test reads the evaluation timestamps from vmalert's rule
 API before shutdown and after restart. Only ticks strictly between those
 evaluations qualify as missed. At such ticks the comparison allows exactly
 the pending samples that the stopped rule would have repeated for both
-instances. All other stored samples must match, including the boundary ticks,
-stale markers and activation times. A regression test removes individual
-samples to verify the comparison still detects losses.
+instances.
+
+A backward clock adjustment can make one evaluator run the same tick twice.
+The test checks the exact number of stored copies against each rule's
+evaluation history before comparing the two paths. Transition markers still
+occur once. Labels, timestamps, values and activation times must match.
+Regression tests cover missing samples, unexplained duplicates and a missing
+copy from a repeated evaluation.
 
 Set `COLLECTOR` to an absolute binary path to override the default. The test
 stops its child processes and keeps the logged temporary directory on failure.
