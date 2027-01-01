@@ -42,7 +42,11 @@ func TestWriteTelemetry(t *testing.T) {
 func checkWriteTelemetry(t *testing.T) {
 	reader := metric.NewManualReader()
 	provider := metric.NewMeterProvider(metric.WithReader(reader))
-	defer provider.Shutdown(context.Background())
+	defer func() {
+		if err := provider.Shutdown(context.Background()); err != nil {
+			t.Error(err)
+		}
+	}()
 	f := NewFactory()
 	set := receivertest.NewNopSettings(f.Type())
 	set.MeterProvider = provider

@@ -76,7 +76,11 @@ func testHTTP(t *testing.T, encodings []string) {
 	if err := rc.Start(t.Context(), componenttest.NewNopHost()); err != nil {
 		t.Fatal(err)
 	}
-	defer rc.Shutdown(context.Background())
+	defer func() {
+		if err := rc.Shutdown(context.Background()); err != nil {
+			t.Error(err)
+		}
+	}()
 	client := http.Client{Timeout: 5 * time.Second}
 	send := func(enc, typ string, data []byte, want int) {
 		t.Helper()
@@ -90,7 +94,9 @@ func testHTTP(t *testing.T, encodings []string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp.Body.Close()
+		if err := resp.Body.Close(); err != nil {
+			t.Fatal(err)
+		}
 		if resp.StatusCode != want {
 			t.Fatalf("%s: status %d want %d", enc, resp.StatusCode, want)
 		}
@@ -108,7 +114,11 @@ func testHTTP(t *testing.T, encodings []string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer z.Close()
+	defer func() {
+		if err := z.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	raw := payload(ts)
 	for enc, data := range map[string][]byte{"zstd": z.EncodeAll(raw, nil), "snappy": snappy.Encode(nil, raw)} {
 		if !slices.Contains(encodings, enc) {

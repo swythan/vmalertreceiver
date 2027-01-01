@@ -32,14 +32,18 @@ type server struct {
 	done chan error
 }
 
-func (s *server) stop() {
+func (s *server) stop(t *testing.T) {
 	if s.done != nil {
 		_ = s.Process.Signal(os.Interrupt)
+		var err error
 		select {
-		case <-s.done:
+		case err = <-s.done:
 		case <-time.After(8 * time.Second):
 			_ = s.Process.Kill()
-			<-s.done
+			err = <-s.done
+		}
+		if err != nil {
+			t.Logf("%s exited during shutdown: %v", s.Path, err)
 		}
 		s.done = nil
 	}
@@ -51,7 +55,11 @@ func start(t *testing.T, bin, logPath, addr string, args ...string) *server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer log.Close()
+	defer func() {
+		if err := log.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	cmd := exec.Command(bin, args...)
 	cmd.Stdout, cmd.Stderr = log, log
 	if err := cmd.Start(); err != nil {
@@ -59,11 +67,13 @@ func start(t *testing.T, bin, logPath, addr string, args ...string) *server {
 	}
 	s := &server{Cmd: cmd, done: make(chan error, 1)}
 	go func() { s.done <- cmd.Wait() }()
-	t.Cleanup(s.stop)
+	t.Cleanup(func() { s.stop(t) })
 	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
 		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
 		if err == nil {
-			conn.Close()
+			if err := conn.Close(); err != nil {
+				t.Fatal(err)
+			}
 			return s
 		}
 		select {
@@ -85,7 +95,11 @@ func get(t *testing.T, endpoint string) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer res.Body.Close()
+	defer func() {
+		if err := res.Body.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	b, err := io.ReadAll(res.Body)
 	if err != nil || res.StatusCode != 200 {
 		t.Fatalf("%s: %v %d %s", endpoint, err, res.StatusCode, b)
@@ -98,7 +112,9 @@ func flush(t *testing.T, store string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res.Body.Close()
+	if err := res.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if res.StatusCode/100 != 2 {
 		t.Fatal(res.Status)
 	}
@@ -198,7 +214,11 @@ func writeNaNs(t *testing.T, base string, at int64) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	if resp.StatusCode != 204 {
 		t.Fatalf("NaN write returned %s", resp.Status)
 	}
@@ -249,7 +269,9 @@ func runLifecycle(t *testing.T, stagger time.Duration) {
 		addrs = append(addrs, ln.Addr().String())
 	}
 	for _, ln := range sockets {
-		ln.Close()
+		if err := ln.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	direct, via, collector := addrs[0], addrs[1], addrs[2]
 	for j, addr := range addrs[:2] {
@@ -330,7 +352,7 @@ func runLifecycle(t *testing.T, stagger time.Duration) {
 	})
 	var stopped sync.WaitGroup
 	for _, a := range alerts {
-		stopped.Go(a.stop)
+		stopped.Go(func() { a.stop(t) })
 	}
 	stopped.Wait()
 	for j := range stores {
@@ -383,7 +405,7 @@ func runLifecycle(t *testing.T, stagger time.Duration) {
 		t.Logf("%s evaluation bounds: %v", stores[j], gaps[j])
 	}
 	for _, a := range alerts {
-		a.stop()
+		a.stop(t)
 	}
 	for _, store := range stores {
 		empty := map[string]string{}

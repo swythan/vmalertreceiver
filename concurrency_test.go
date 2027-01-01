@@ -128,7 +128,11 @@ func TestOverloadBeforeUploadCompletes(t *testing.T) {
 	if err := in.Start(t.Context(), componenttest.NewNopHost()); err != nil {
 		t.Fatal(err)
 	}
-	defer in.Shutdown(context.Background())
+	defer func() {
+		if err := in.Shutdown(context.Background()); err != nil {
+			t.Error(err)
+		}
+	}()
 	in.inFlight <- struct{}{}
 	defer func() { <-in.inFlight }()
 
@@ -138,7 +142,11 @@ func TestOverloadBeforeUploadCompletes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	defer func() {
+		if err := conn.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +158,11 @@ func TestOverloadBeforeUploadCompletes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("waiting for overload response during partial upload: %v", err)
 	}
-	defer res.Body.Close()
+	defer func() {
+		if err := res.Body.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	if res.StatusCode != http.StatusServiceUnavailable || !res.Close {
 		t.Fatalf("got %s, close=%v", res.Status, res.Close)
 	}
@@ -171,14 +183,18 @@ func TestShutdownDrainsWrite(t *testing.T) {
 	if err := in.Start(t.Context(), componenttest.NewNopHost()); err != nil {
 		t.Fatal(err)
 	}
-	defer in.Shutdown(context.Background())
+	defer func() {
+		if err := in.Shutdown(context.Background()); err != nil {
+			t.Error(err)
+		}
+	}()
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
 	done := make(chan error, 1)
 	go func() {
 		res, err := http.DefaultClient.Do(request(t.Context(), "http://"+in.endpoint, bytes.NewReader(b)))
 		if err == nil {
-			res.Body.Close()
+			err = res.Body.Close()
 			if res.StatusCode != 204 {
 				err = errors.New(res.Status)
 			}
