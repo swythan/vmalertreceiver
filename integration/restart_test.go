@@ -141,9 +141,9 @@ func compareSamples(direct, via []sample, gaps [2]map[string]restartGap, begin, 
 		expected[i] = counts
 	}
 	for i, counts := range expected {
-		for row, n := range counts {
-			if other := expected[1-i][row]; other != n {
-				return fmt.Errorf("path %d has %d copies of %v, other path has %d", i, n, row, other)
+		for row, copies := range counts {
+			if other := expected[1-i][row]; other != copies {
+				return fmt.Errorf("path %d has %d copies of %v, other path has %d", i, copies, row, other)
 			}
 		}
 	}

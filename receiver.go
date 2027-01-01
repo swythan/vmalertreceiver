@@ -36,12 +36,12 @@ type Config struct {
 // NewFactory registers the vmalert metrics receiver with a Collector build.
 func NewFactory() receiver.Factory {
 	return receiver.NewFactory(component.MustNewType("vmalert"), func() component.Config {
-		s := confighttp.NewDefaultServerConfig()
-		s.NetAddr.Endpoint = "localhost:8428"
-		s.MaxRequestBodySize = 32 << 20
-		s.CompressionAlgorithms = []string{"zstd", "snappy"}
+		serverCfg := confighttp.NewDefaultServerConfig()
+		serverCfg.NetAddr.Endpoint = "localhost:8428"
+		serverCfg.MaxRequestBodySize = 32 << 20
+		serverCfg.CompressionAlgorithms = []string{"zstd", "snappy"}
 		return &Config{
-			ServerConfig: s, MaxConcurrentRequests: 4,
+			ServerConfig: serverCfg, MaxConcurrentRequests: 4,
 			MaxPoints: 100_000, MaxLabelsPerSeries: 128,
 			MaxAttributes: 500_000, MaxAttributeBytes: 32 << 20,
 		}
@@ -61,8 +61,8 @@ func (c *Config) Validate() error {
 	if len(c.CompressionAlgorithms) == 0 {
 		return errors.New("at least one encoding is required")
 	}
-	for _, v := range c.CompressionAlgorithms {
-		if v != "zstd" && v != "snappy" {
+	for _, encoding := range c.CompressionAlgorithms {
+		if encoding != "zstd" && encoding != "snappy" {
 			return errors.New("only zstd and snappy are supported")
 		}
 	}
@@ -103,37 +103,37 @@ func create(_ context.Context, set receiver.Settings, c component.Config, next c
 	}, nil
 }
 
-func (i *input) Start(ctx context.Context, h component.Host) error {
-	s := i.cfg.ServerConfig
+func (in *input) Start(ctx context.Context, host component.Host) error {
+	serverCfg := in.cfg.ServerConfig
 	// Keep confighttp's wire limit. Decode here because its middleware maps
 	// decoder failures to 400, which switches vmalert to Snappy permanently.
-	s.CompressionAlgorithms = []string{}
+	serverCfg.CompressionAlgorithms = []string{}
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /api/v1/write", i.write)
-	ext := h.GetExtensions()
-	srv, err := s.ToServer(ctx, ext, i.set.TelemetrySettings, mux)
+	mux.HandleFunc("POST /api/v1/write", in.write)
+	ext := host.GetExtensions()
+	srv, err := serverCfg.ToServer(ctx, ext, in.set.TelemetrySettings, mux)
 	if err != nil {
 		return err
 	}
-	ln, err := s.ToListenerWithOptions(ctx, confighttp.WithExtensions(ext))
+	listener, err := serverCfg.ToListenerWithOptions(ctx, confighttp.WithExtensions(ext))
 	if err != nil {
 		return err
 	}
-	i.endpoint = ln.Addr().String()
-	i.server = srv
+	in.endpoint = listener.Addr().String()
+	in.server = srv
 	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			componentstatus.ReportStatus(h, componentstatus.NewFatalErrorEvent(err))
+		if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			componentstatus.ReportStatus(host, componentstatus.NewFatalErrorEvent(err))
 		}
 	}()
 	return nil
 }
 
-func (i *input) Shutdown(ctx context.Context) error {
-	if i.server == nil {
+func (in *input) Shutdown(ctx context.Context) error {
+	if in.server == nil {
 		return nil
 	}
-	return i.server.Shutdown(ctx)
+	return in.server.Shutdown(ctx)
 }
 
 var errTooLarge = errors.New("remote write exceeds configured limits")
@@ -143,33 +143,33 @@ func readPayload(r *http.Request, encoding string, limit int64) ([]byte, error) 
 		return nil, errTooLarge
 	}
 	if encoding == "snappy" {
-		b, err := io.ReadAll(r.Body)
+		payload, err := io.ReadAll(r.Body)
 		if err != nil {
 			return nil, err
 		}
-		size, err := snappy.DecodedLen(b)
+		size, err := snappy.DecodedLen(payload)
 		if err != nil {
 			return nil, err
 		}
 		if int64(size) > limit {
 			return nil, errTooLarge
 		}
-		return snappy.Decode(nil, b)
+		return snappy.Decode(nil, payload)
 	}
-	dec, err := zstd.NewReader(r.Body, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(uint64(limit)))
+	decoder, err := zstd.NewReader(r.Body, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(uint64(limit)))
 	if err != nil {
 		return nil, err
 	}
-	defer dec.Close()
-	b, err := io.ReadAll(io.LimitReader(dec, limit+1))
-	if int64(len(b)) > limit || errors.Is(err, zstd.ErrWindowSizeExceeded) || errors.Is(err, zstd.ErrDecoderSizeExceeded) {
+	defer decoder.Close()
+	payload, err := io.ReadAll(io.LimitReader(decoder, limit+1))
+	if int64(len(payload)) > limit || errors.Is(err, zstd.ErrWindowSizeExceeded) || errors.Is(err, zstd.ErrDecoderSizeExceeded) {
 		return nil, errTooLarge
 	}
-	return b, err
+	return payload, err
 }
 
-func (i *input) write(w http.ResponseWriter, r *http.Request) {
-	ctx := i.report.StartMetricsOp(r.Context())
+func (in *input) write(w http.ResponseWriter, r *http.Request) {
+	ctx := in.report.StartMetricsOp(r.Context())
 	// Before translation there is no reliable OTLP point count. Record one
 	// rejection per request without decoding again or inventing a point count.
 	reject := func(message string, status int) {
@@ -182,15 +182,15 @@ func (i *input) write(w http.ResponseWriter, r *http.Request) {
 		case http.StatusServiceUnavailable:
 			reason = "overloaded"
 		}
-		i.rejected.Add(ctx, 1, metric.WithAttributes(attribute.String("receiver", i.set.ID.String()), attribute.String("reason", reason)))
-		i.report.EndMetricsOp(ctx, "protobuf", 0, errors.New(message))
+		in.rejected.Add(ctx, 1, metric.WithAttributes(attribute.String("receiver", in.set.ID.String()), attribute.String("reason", reason)))
+		in.report.EndMetricsOp(ctx, "protobuf", 0, errors.New(message))
 		http.Error(w, message, status)
 	}
 	// Bound live batches through synchronous consumption. Waiting here would
 	// leave senders holding connections and compressed request bodies open.
 	select {
-	case i.inFlight <- struct{}{}:
-		defer func() { <-i.inFlight }()
+	case in.inFlight <- struct{}{}:
+		defer func() { <-in.inFlight }()
 	default:
 		// Otherwise net/http may drain an unfinished HTTP/1 upload before
 		// flushing the 503. HTTP/2 handles requests on independent streams.
@@ -206,11 +206,11 @@ func (i *input) write(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	encoding := r.Header.Get("Content-Encoding")
-	if !slices.Contains(i.cfg.CompressionAlgorithms, encoding) {
+	if !slices.Contains(in.cfg.CompressionAlgorithms, encoding) {
 		reject("unsupported remote write encoding", http.StatusUnsupportedMediaType)
 		return
 	}
-	b, err := readPayload(r, encoding, i.cfg.MaxRequestBodySize)
+	payload, err := readPayload(r, encoding, in.cfg.MaxRequestBodySize)
 	if err != nil {
 		var sizeErr *http.MaxBytesError
 		if errors.As(err, &sizeErr) || errors.Is(err, errTooLarge) {
@@ -220,12 +220,12 @@ func (i *input) write(w http.ResponseWriter, r *http.Request) {
 		reject("invalid compressed request", http.StatusBadRequest)
 		return
 	}
-	var wr prompb.WriteRequest
-	if err := wr.Unmarshal(b); err != nil {
+	var writeReq prompb.WriteRequest
+	if err := writeReq.Unmarshal(payload); err != nil {
 		reject("invalid WriteRequest", http.StatusBadRequest)
 		return
 	}
-	md, err := translate(&wr, &i.cfg)
+	metrics, err := translate(&writeReq, &in.cfg)
 	if err != nil {
 		status := http.StatusUnprocessableEntity
 		if errors.Is(err, errTooLarge) {
@@ -234,11 +234,11 @@ func (i *input) write(w http.ResponseWriter, r *http.Request) {
 		reject(err.Error(), status)
 		return
 	}
-	points := md.DataPointCount()
+	points := metrics.DataPointCount()
 	if points > 0 {
-		err = i.next.ConsumeMetrics(ctx, md)
+		err = in.next.ConsumeMetrics(ctx, metrics)
 	}
-	i.report.EndMetricsOp(ctx, "protobuf", points, err)
+	in.report.EndMetricsOp(ctx, "protobuf", points, err)
 	if err != nil {
 		status := http.StatusServiceUnavailable
 		if consumererror.IsPermanent(err) {

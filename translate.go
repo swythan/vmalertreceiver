@@ -13,109 +13,109 @@ import (
 
 // preflight checks the whole batch before allocating OTLP points. A replay
 // repeats each series' labels on every point, even when the input is small.
-func preflight(wr *prompb.WriteRequest, cfg *Config) (map[string]int, error) {
+func preflight(writeReq *prompb.WriteRequest, cfg *Config) (map[string]int, error) {
 	points, attributes, bytesLeft := cfg.MaxPoints, cfg.MaxAttributes, cfg.MaxAttributeBytes
 	counts := make(map[string]int)
 	seen := make(map[string]struct{})
-	for j := range wr.Timeseries {
-		ts := &wr.Timeseries[j]
-		if len(ts.Histograms) > 0 || len(ts.Exemplars) > 0 {
+	for j := range writeReq.Timeseries {
+		series := &writeReq.Timeseries[j]
+		if len(series.Histograms) > 0 || len(series.Exemplars) > 0 {
 			return nil, errors.New("only scalar vmalert results are supported")
 		}
-		n := len(ts.Samples)
-		if n > points || len(ts.Labels) > cfg.MaxLabelsPerSeries {
+		sampleCount := len(series.Samples)
+		if sampleCount > points || len(series.Labels) > cfg.MaxLabelsPerSeries {
 			return nil, errTooLarge
 		}
-		points -= n
+		points -= sampleCount
 		clear(seen)
 		name := ""
-		for _, l := range ts.Labels {
-			if l.Name == "" || !utf8.ValidString(l.Name) || !utf8.ValidString(l.Value) {
+		for _, label := range series.Labels {
+			if label.Name == "" || !utf8.ValidString(label.Name) || !utf8.ValidString(label.Value) {
 				return nil, errors.New("invalid label")
 			}
-			if _, ok := seen[l.Name]; ok {
+			if _, ok := seen[label.Name]; ok {
 				return nil, errors.New("duplicate label")
 			}
-			seen[l.Name] = struct{}{}
-			if l.Name == "__name__" {
-				name = l.Value
+			seen[label.Name] = struct{}{}
+			if label.Name == "__name__" {
+				name = label.Value
 				continue
 			}
 			// Check the quotient first so multiplication cannot overflow.
-			width := int64(len(l.Name)) + int64(len(l.Value))
-			if n > attributes || int64(n) > bytesLeft/width {
+			width := int64(len(label.Name)) + int64(len(label.Value))
+			if sampleCount > attributes || int64(sampleCount) > bytesLeft/width {
 				return nil, errTooLarge
 			}
-			attributes -= n
-			bytesLeft -= int64(n) * width
+			attributes -= sampleCount
+			bytesLeft -= int64(sampleCount) * width
 		}
 		if name == "" {
 			return nil, errors.New("missing metric name")
 		}
-		for _, sample := range ts.Samples {
+		for _, sample := range series.Samples {
 			if sample.Timestamp < 0 || sample.Timestamp > math.MaxUint64/1000000 {
 				return nil, errors.New("timestamp outside OTLP range")
 			}
 		}
-		if n > 0 {
-			counts[name] += n
+		if sampleCount > 0 {
+			counts[name] += sampleCount
 		}
 	}
 	return counts, nil
 }
 
-func translate(wr *prompb.WriteRequest, cfg *Config) (pmetric.Metrics, error) {
-	counts, err := preflight(wr, cfg)
+func translate(writeReq *prompb.WriteRequest, cfg *Config) (pmetric.Metrics, error) {
+	counts, err := preflight(writeReq, cfg)
 	if err != nil {
 		return pmetric.Metrics{}, err
 	}
-	md := pmetric.NewMetrics()
-	scope := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
+	metrics := pmetric.NewMetrics()
+	scope := metrics.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
 	scope.Scope().SetName("vmalertreceiver")
 	scope.Metrics().EnsureCapacity(len(counts))
 	gauges := make(map[string]pmetric.NumberDataPointSlice, len(counts))
-	for j := range wr.Timeseries {
-		ts := &wr.Timeseries[j]
-		if len(ts.Samples) == 0 {
+	for j := range writeReq.Timeseries {
+		series := &writeReq.Timeseries[j]
+		if len(series.Samples) == 0 {
 			continue
 		}
 		var name string
-		for _, l := range ts.Labels {
-			if l.Name == "__name__" {
-				name = l.Value
+		for _, label := range series.Labels {
+			if label.Name == "__name__" {
+				name = label.Value
 				break
 			}
 		}
 		points, ok := gauges[name]
 		if !ok {
-			m := scope.Metrics().AppendEmpty()
-			m.SetName(name)
-			points = m.SetEmptyGauge().DataPoints()
+			metric := scope.Metrics().AppendEmpty()
+			metric.SetName(name)
+			points = metric.SetEmptyGauge().DataPoints()
 			points.EnsureCapacity(counts[name])
 			gauges[name] = points
 		}
 		var first pcommon.Map
-		for idx, sample := range ts.Samples {
-			p := points.AppendEmpty()
-			p.SetTimestamp(pcommon.Timestamp(uint64(sample.Timestamp) * 1000000))
+		for idx, sample := range series.Samples {
+			point := points.AppendEmpty()
+			point.SetTimestamp(pcommon.Timestamp(uint64(sample.Timestamp) * 1000000))
 			if value.IsStaleNaN(sample.Value) {
-				p.SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+				point.SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
 			} else {
-				p.SetDoubleValue(sample.Value)
+				point.SetDoubleValue(sample.Value)
 			}
-			attrs := p.Attributes()
+			attrs := point.Attributes()
 			if idx > 0 {
 				first.CopyTo(attrs)
 				continue
 			}
 			first = attrs
-			attrs.EnsureCapacity(len(ts.Labels) - 1)
-			for _, l := range ts.Labels {
-				if l.Name != "__name__" {
-					attrs.PutStr(l.Name, l.Value)
+			attrs.EnsureCapacity(len(series.Labels) - 1)
+			for _, label := range series.Labels {
+				if label.Name != "__name__" {
+					attrs.PutStr(label.Name, label.Value)
 				}
 			}
 		}
 	}
-	return md, nil
+	return metrics, nil
 }

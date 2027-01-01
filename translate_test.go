@@ -15,15 +15,15 @@ func TestRuleSeries(t *testing.T) {
 			Samples: []prompb.Sample{{Timestamp: 1000, Value: 1}},
 		}
 	}
-	a, b := series("ALERTS"), series("ALERTS")
-	a.Labels = append(a.Labels, prompb.Label{Name: "alertname", Value: "HighCPU"})
-	b.Labels = append(b.Labels, prompb.Label{Name: "alertname", Value: "LowDisk"})
-	md, err := translate(&prompb.WriteRequest{Timeseries: []prompb.TimeSeries{a, b, series("ALERTS_FOR_STATE"), series("total")}}, NewFactory().CreateDefaultConfig().(*Config))
+	highCPU, lowDisk := series("ALERTS"), series("ALERTS")
+	highCPU.Labels = append(highCPU.Labels, prompb.Label{Name: "alertname", Value: "HighCPU"})
+	lowDisk.Labels = append(lowDisk.Labels, prompb.Label{Name: "alertname", Value: "LowDisk"})
+	metrics, err := translate(&prompb.WriteRequest{Timeseries: []prompb.TimeSeries{highCPU, lowDisk, series("ALERTS_FOR_STATE"), series("total")}}, NewFactory().CreateDefaultConfig().(*Config))
 	if err != nil {
 		t.Fatal(err)
 	}
-	ms := md.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics()
-	if ms.Len() != 3 || ms.At(0).Gauge().DataPoints().Len() != 2 || ms.At(2).Gauge().DataPoints().At(0).Attributes().Len() != 0 {
+	scopeMetrics := metrics.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics()
+	if scopeMetrics.Len() != 3 || scopeMetrics.At(0).Gauge().DataPoints().Len() != 2 || scopeMetrics.At(2).Gauge().DataPoints().At(0).Attributes().Len() != 0 {
 		t.Fatal("expected two alert points, a state metric and an unlabeled gauge")
 	}
 
@@ -50,14 +50,14 @@ func TestExpansionBudget(t *testing.T) {
 		Labels:  []prompb.Label{{Name: "__name__", Value: "rule"}, {Name: "a", Value: "bc"}, {Name: "x", Value: "y"}},
 		Samples: []prompb.Sample{{Timestamp: 1}, {Timestamp: 2}},
 	}
-	wr := &prompb.WriteRequest{Timeseries: []prompb.TimeSeries{series, series}}
+	writeReq := &prompb.WriteRequest{Timeseries: []prompb.TimeSeries{series, series}}
 	cfg := NewFactory().CreateDefaultConfig().(*Config)
 	cfg.MaxPoints, cfg.MaxLabelsPerSeries, cfg.MaxAttributes, cfg.MaxAttributeBytes = 4, 3, 8, 20
-	md, err := translate(wr, cfg)
-	if err != nil || md.DataPointCount() != 4 {
+	metrics, err := translate(writeReq, cfg)
+	if err != nil || metrics.DataPointCount() != 4 {
 		t.Fatalf("at limits: %v", err)
 	}
-	points := md.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints()
+	points := metrics.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints()
 	points.At(0).Attributes().PutStr("a", "changed")
 	if v, ok := points.At(1).Attributes().Get("a"); !ok || v.Str() != "bc" {
 		t.Fatal("replayed points must have independent copies of their labels")
@@ -71,7 +71,7 @@ func TestExpansionBudget(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			c := *cfg
 			lower(&c)
-			if _, err := translate(wr, &c); err != errTooLarge {
+			if _, err := translate(writeReq, &c); err != errTooLarge {
 				t.Fatalf("got %v", err)
 			}
 		})
@@ -79,11 +79,11 @@ func TestExpansionBudget(t *testing.T) {
 }
 
 func replayBatch() *prompb.WriteRequest {
-	ts := prompb.TimeSeries{Labels: []prompb.Label{{Name: "__name__", Value: "rule"}}, Samples: make([]prompb.Sample, 1000)}
+	series := prompb.TimeSeries{Labels: []prompb.Label{{Name: "__name__", Value: "rule"}}, Samples: make([]prompb.Sample, 1000)}
 	for j := range 100 {
-		ts.Labels = append(ts.Labels, prompb.Label{Name: fmt.Sprintf("label%d", j), Value: "test"})
+		series.Labels = append(series.Labels, prompb.Label{Name: fmt.Sprintf("label%d", j), Value: "test"})
 	}
-	return &prompb.WriteRequest{Timeseries: []prompb.TimeSeries{ts}}
+	return &prompb.WriteRequest{Timeseries: []prompb.TimeSeries{series}}
 }
 
 func TestLargeReplay(t *testing.T) {
@@ -96,10 +96,10 @@ func TestLargeReplay(t *testing.T) {
 
 func BenchmarkReplay(b *testing.B) {
 	cfg := NewFactory().CreateDefaultConfig().(*Config)
-	wr := replayBatch()
+	writeReq := replayBatch()
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := translate(wr, cfg); err != nil {
+		if _, err := translate(writeReq, cfg); err != nil {
 			b.Fatal(err)
 		}
 	}

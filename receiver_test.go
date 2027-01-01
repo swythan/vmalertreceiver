@@ -49,27 +49,27 @@ func TestHTTP(t *testing.T) {
 }
 
 func testHTTP(t *testing.T, encodings []string) {
-	f := NewFactory()
-	cfg := f.CreateDefaultConfig().(*Config)
+	factory := NewFactory()
+	cfg := factory.CreateDefaultConfig().(*Config)
 	cfg.NetAddr.Endpoint = "127.0.0.1:0"
 	cfg.CompressionAlgorithms = encodings
 	cfg.MaxPoints = 3
 	cfg.MaxRequestBodySize = 4096
 	out := make(chan pmetric.Metrics, 10)
-	next, err := consumer.NewMetrics(func(_ context.Context, md pmetric.Metrics) error {
-		switch md.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Name() {
+	next, err := consumer.NewMetrics(func(_ context.Context, metrics pmetric.Metrics) error {
+		switch metrics.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Name() {
 		case "retry":
 			return errors.New("busy")
 		case "reject":
 			return consumererror.NewPermanent(errors.New("invalid"))
 		}
-		out <- md
+		out <- metrics
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	rc, err := f.CreateMetrics(t.Context(), receivertest.NewNopSettings(f.Type()), cfg, next)
+	rc, err := factory.CreateMetrics(t.Context(), receivertest.NewNopSettings(factory.Type()), cfg, next)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,38 +102,38 @@ func testHTTP(t *testing.T, encodings []string) {
 		}
 	}
 	const typ = "application/x-protobuf"
-	ts := prompb.TimeSeries{Labels: []prompb.Label{{Name: "__name__", Value: "job:rate5m"}, {Name: "job", Value: "test"}, {Name: "instance", Value: "a"}}, Samples: []prompb.Sample{{Timestamp: 1234, Value: 2.5}, {Timestamp: 5678, Value: math.Float64frombits(value.StaleNaN)}, {Timestamp: 9876, Value: math.NaN()}}}
+	testSeries := prompb.TimeSeries{Labels: []prompb.Label{{Name: "__name__", Value: "job:rate5m"}, {Name: "job", Value: "test"}, {Name: "instance", Value: "a"}}, Samples: []prompb.Sample{{Timestamp: 1234, Value: 2.5}, {Timestamp: 5678, Value: math.Float64frombits(value.StaleNaN)}, {Timestamp: 9876, Value: math.NaN()}}}
 	payload := func(series ...prompb.TimeSeries) []byte {
-		b, err := (&prompb.WriteRequest{Timeseries: series}).Marshal()
+		data, err := (&prompb.WriteRequest{Timeseries: series}).Marshal()
 		if err != nil {
 			t.Fatal(err)
 		}
-		return b
+		return data
 	}
-	z, err := zstd.NewWriter(nil, zstd.WithWindowSize(4096))
+	encoder, err := zstd.NewWriter(nil, zstd.WithWindowSize(4096))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() {
-		if err := z.Close(); err != nil {
+		if err := encoder.Close(); err != nil {
 			t.Error(err)
 		}
 	}()
-	raw := payload(ts)
-	for enc, data := range map[string][]byte{"zstd": z.EncodeAll(raw, nil), "snappy": snappy.Encode(nil, raw)} {
+	raw := payload(testSeries)
+	for enc, data := range map[string][]byte{"zstd": encoder.EncodeAll(raw, nil), "snappy": snappy.Encode(nil, raw)} {
 		if !slices.Contains(encodings, enc) {
 			send(enc, typ, data, 415)
 			continue
 		}
 		send(enc, typ, data, 204)
 		select {
-		case md := <-out:
-			m := md.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0)
-			pts := m.Gauge().DataPoints()
-			if m.Name() != "job:rate5m" || pts.Len() != 3 || pts.At(0).Timestamp() != 1234000000 || pts.At(0).DoubleValue() != 2.5 || !pts.At(1).Flags().NoRecordedValue() || pts.At(2).Flags().NoRecordedValue() || !math.IsNaN(pts.At(2).DoubleValue()) {
+		case metrics := <-out:
+			metric := metrics.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0)
+			points := metric.Gauge().DataPoints()
+			if metric.Name() != "job:rate5m" || points.Len() != 3 || points.At(0).Timestamp() != 1234000000 || points.At(0).DoubleValue() != 2.5 || !points.At(1).Flags().NoRecordedValue() || points.At(2).Flags().NoRecordedValue() || !math.IsNaN(points.At(2).DoubleValue()) {
 				t.Fatal("incorrect gauge")
 			}
-			attrs := pts.At(0).Attributes().AsRaw()
+			attrs := points.At(0).Attributes().AsRaw()
 			if len(attrs) != 2 || attrs["job"] != "test" || attrs["instance"] != "a" {
 				t.Fatal(attrs)
 			}
@@ -142,24 +142,24 @@ func testHTTP(t *testing.T, encodings []string) {
 		}
 	}
 	for _, enc := range encodings {
-		encode := func(b []byte) []byte {
+		encode := func(uncompressed []byte) []byte {
 			if enc == "snappy" {
-				return snappy.Encode(nil, b)
+				return snappy.Encode(nil, uncompressed)
 			}
-			return z.EncodeAll(b, nil)
+			return encoder.EncodeAll(uncompressed, nil)
 		}
 		send(enc, typ+";proto=io.prometheus.write.v2.Request", encode(raw), 415)
 		send(enc, typ, []byte{255}, 400)
 		send(enc, typ, encode([]byte{255}), 400)
 		send(enc, typ, encode(make([]byte, 5000)), 413)
 		send(enc, typ, make([]byte, 5000), 413)
-		send(enc, typ, encode(payload(ts, prompb.TimeSeries{})), 422)
-		send(enc, typ, encode(payload(ts, ts)), 413)
+		send(enc, typ, encode(payload(testSeries, prompb.TimeSeries{})), 422)
+		send(enc, typ, encode(payload(testSeries, testSeries)), 413)
 		for name, status := range map[string]int{"retry": 503, "reject": 422} {
-			ts.Labels[0].Value = name
-			send(enc, typ, encode(payload(ts)), status)
+			testSeries.Labels[0].Value = name
+			send(enc, typ, encode(payload(testSeries)), status)
 		}
-		ts.Labels[0].Value = "job:rate5m"
+		testSeries.Labels[0].Value = "job:rate5m"
 		send(enc, typ, encode(raw), 204)
 		select {
 		case <-out:

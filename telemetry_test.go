@@ -47,21 +47,21 @@ func checkWriteTelemetry(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	f := NewFactory()
-	set := receivertest.NewNopSettings(f.Type())
+	factory := NewFactory()
+	set := receivertest.NewNopSettings(factory.Type())
 	set.MeterProvider = provider
-	cfg := f.CreateDefaultConfig().(*Config)
+	cfg := factory.CreateDefaultConfig().(*Config)
 	cfg.MaxPoints = 3
 	var downstream error
-	next, err := consumer.NewMetrics(func(_ context.Context, md pmetric.Metrics) error {
+	next, err := consumer.NewMetrics(func(_ context.Context, metrics pmetric.Metrics) error {
 		// A mutating processor may take ownership of the batch.
-		md.ResourceMetrics().RemoveIf(func(pmetric.ResourceMetrics) bool { return true })
+		metrics.ResourceMetrics().RemoveIf(func(pmetric.ResourceMetrics) bool { return true })
 		return downstream
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	rc, err := f.CreateMetrics(t.Context(), set, cfg, next)
+	rc, err := factory.CreateMetrics(t.Context(), set, cfg, next)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,13 +76,13 @@ func checkWriteTelemetry(t *testing.T) {
 			t.Fatalf("got %d want %d", w.Code, status)
 		}
 	}
-	batch := func(n int) []byte {
-		wr := prompb.WriteRequest{Timeseries: []prompb.TimeSeries{{Labels: []prompb.Label{{Name: "__name__", Value: "probe"}}, Samples: make([]prompb.Sample, n)}}}
-		b, err := wr.Marshal()
+	batch := func(sampleCount int) []byte {
+		writeReq := prompb.WriteRequest{Timeseries: []prompb.TimeSeries{{Labels: []prompb.Label{{Name: "__name__", Value: "probe"}}, Samples: make([]prompb.Sample, sampleCount)}}}
+		payload, err := writeReq.Marshal()
 		if err != nil {
 			t.Fatal(err)
 		}
-		return snappy.Encode(nil, b)
+		return snappy.Encode(nil, payload)
 	}
 	send(batch(2), "snappy", 204)
 	in := rc.(*input)
@@ -108,8 +108,8 @@ func checkWriteTelemetry(t *testing.T) {
 	}
 	got := map[string]int64{}
 	for _, scope := range rm.ScopeMetrics {
-		for _, m := range scope.Metrics {
-			sum, ok := m.Data.(metricdata.Sum[int64])
+		for _, metric := range scope.Metrics {
+			sum, ok := metric.Data.(metricdata.Sum[int64])
 			if !ok {
 				continue
 			}
@@ -117,14 +117,14 @@ func checkWriteTelemetry(t *testing.T) {
 				if pt.Value == 0 {
 					continue
 				}
-				if m.Name == "otelcol_receiver_vmalert_rejected_requests" {
+				if metric.Name == "otelcol_receiver_vmalert_rejected_requests" {
 					reason, _ := pt.Attributes.Value(attribute.Key("reason"))
 					if pt.Attributes.Len() != 2 {
 						t.Fatalf("unexpected attributes: %v", pt.Attributes)
 					}
 					got[reason.AsString()] += pt.Value
 				} else {
-					got[m.Name] += pt.Value
+					got[metric.Name] += pt.Value
 				}
 			}
 		}

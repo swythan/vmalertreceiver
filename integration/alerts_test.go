@@ -32,20 +32,20 @@ type server struct {
 	done chan error
 }
 
-func (s *server) stop(t *testing.T) {
-	if s.done != nil {
-		_ = s.Process.Signal(os.Interrupt)
+func (srv *server) stop(t *testing.T) {
+	if srv.done != nil {
+		_ = srv.Process.Signal(os.Interrupt)
 		var err error
 		select {
-		case err = <-s.done:
+		case err = <-srv.done:
 		case <-time.After(8 * time.Second):
-			_ = s.Process.Kill()
-			err = <-s.done
+			_ = srv.Process.Kill()
+			err = <-srv.done
 		}
 		if err != nil {
-			t.Logf("%s exited during shutdown: %v", s.Path, err)
+			t.Logf("%s exited during shutdown: %v", srv.Path, err)
 		}
-		s.done = nil
+		srv.done = nil
 	}
 }
 
@@ -65,20 +65,20 @@ func start(t *testing.T, bin, logPath, addr string, args ...string) *server {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	s := &server{Cmd: cmd, done: make(chan error, 1)}
-	go func() { s.done <- cmd.Wait() }()
-	t.Cleanup(func() { s.stop(t) })
+	srv := &server{Cmd: cmd, done: make(chan error, 1)}
+	go func() { srv.done <- cmd.Wait() }()
+	t.Cleanup(func() { srv.stop(t) })
 	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
 		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
 		if err == nil {
 			if err := conn.Close(); err != nil {
 				t.Fatal(err)
 			}
-			return s
+			return srv
 		}
 		select {
-		case err := <-s.done:
-			s.done = nil
+		case err := <-srv.done:
+			srv.done = nil
 			t.Fatalf("%s exited: %v. See %s", bin, err, logPath)
 		case <-time.After(100 * time.Millisecond):
 		}
@@ -100,11 +100,11 @@ func get(t *testing.T, endpoint string) []byte {
 			t.Error(err)
 		}
 	}()
-	b, err := io.ReadAll(res.Body)
+	body, err := io.ReadAll(res.Body)
 	if err != nil || res.StatusCode != 200 {
-		t.Fatalf("%s: %v %d %s", endpoint, err, res.StatusCode, b)
+		t.Fatalf("%s: %v %d %s", endpoint, err, res.StatusCode, body)
 	}
-	return b
+	return body
 }
 
 func flush(t *testing.T, store string) {
@@ -122,7 +122,7 @@ func flush(t *testing.T, store string) {
 
 func query(t *testing.T, base, expr string, at int64) map[string]string {
 	t.Helper()
-	q := url.Values{"query": {expr}, "time": {strconv.FormatInt(at, 10)}, "step": {"60s"}, "nocache": {"1"}}
+	params := url.Values{"query": {expr}, "time": {strconv.FormatInt(at, 10)}, "step": {"60s"}, "nocache": {"1"}}
 	var response struct {
 		Data struct {
 			Result []struct {
@@ -131,17 +131,17 @@ func query(t *testing.T, base, expr string, at int64) map[string]string {
 			}
 		}
 	}
-	b := get(t, base+"/api/v1/query?"+q.Encode())
-	if err := json.Unmarshal(b, &response); err != nil {
+	body := get(t, base+"/api/v1/query?"+params.Encode())
+	if err := json.Unmarshal(body, &response); err != nil {
 		t.Fatal(err)
 	}
 	got := map[string]string{}
-	for _, r := range response.Data.Result {
-		k := r.Metric["instance"]
-		if _, ok := got[k]; ok {
-			t.Fatalf("duplicate instance in %s: %s", expr, b)
+	for _, result := range response.Data.Result {
+		instance := result.Metric["instance"]
+		if _, ok := got[instance]; ok {
+			t.Fatalf("duplicate instance in %s: %s", expr, body)
 		}
-		got[k] = r.Value[1].(string)
+		got[instance] = result.Value[1].(string)
 	}
 	return got
 }
@@ -160,21 +160,21 @@ type sample struct {
 }
 
 func export(t *testing.T, base string) []sample {
-	q := url.Values{"match[]": {`{__name__=~"ALERTS|ALERTS_FOR_STATE|live:probe|nan_probe"}`}}
-	dec := json.NewDecoder(bytes.NewReader(get(t, base+"/api/v1/export?"+q.Encode())))
+	params := url.Values{"match[]": {`{__name__=~"ALERTS|ALERTS_FOR_STATE|live:probe|nan_probe"}`}}
+	decoder := json.NewDecoder(bytes.NewReader(get(t, base+"/api/v1/export?"+params.Encode())))
 	var rows []sample
-	for dec.More() {
-		var r struct {
+	for decoder.More() {
+		var result struct {
 			Metric     map[string]string
 			Timestamps []int64
 			Values     []json.RawMessage
 		}
-		if err := dec.Decode(&r); err != nil {
+		if err := decoder.Decode(&result); err != nil {
 			t.Fatal(err)
 		}
-		labels, _ := json.Marshal(r.Metric)
-		for i, ts := range r.Timestamps {
-			rows = append(rows, sample{string(labels), ts, string(r.Values[i])})
+		labels, _ := json.Marshal(result.Metric)
+		for i, timestamp := range result.Timestamps {
+			rows = append(rows, sample{string(labels), timestamp, string(result.Values[i])})
 		}
 	}
 	sort.Slice(rows, func(i, j int) bool {
@@ -189,18 +189,18 @@ func export(t *testing.T, base string) []sample {
 // Ordinary NaNs disappear from PromQL expression results. Send the two IEEE
 // payloads explicitly through both remote write paths to test their distinction.
 func writeNaNs(t *testing.T, base string, at int64) {
-	var wr prompb.WriteRequest
+	var writeReq prompb.WriteRequest
 	for _, kind := range []string{"ordinary", "stale"} {
-		v := math.NaN()
+		sampleValue := math.NaN()
 		if kind == "stale" {
-			v = math.Float64frombits(value.StaleNaN)
+			sampleValue = math.Float64frombits(value.StaleNaN)
 		}
-		wr.Timeseries = append(wr.Timeseries, prompb.TimeSeries{
+		writeReq.Timeseries = append(writeReq.Timeseries, prompb.TimeSeries{
 			Labels:  []prompb.Label{{Name: "__name__", Value: "nan_probe"}, {Name: "instance", Value: kind}},
-			Samples: []prompb.Sample{{Timestamp: (at - 2) * 1000, Value: 9}, {Timestamp: at * 1000, Value: v}},
+			Samples: []prompb.Sample{{Timestamp: (at - 2) * 1000, Value: 9}, {Timestamp: at * 1000, Value: sampleValue}},
 		})
 	}
-	raw, err := wr.Marshal()
+	raw, err := writeReq.Marshal()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -261,15 +261,15 @@ func runLifecycle(t *testing.T, stagger time.Duration) {
 	var sockets []net.Listener
 	var addrs []string
 	for range 5 {
-		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
-		sockets = append(sockets, ln)
-		addrs = append(addrs, ln.Addr().String())
+		sockets = append(sockets, listener)
+		addrs = append(addrs, listener.Addr().String())
 	}
-	for _, ln := range sockets {
-		if err := ln.Close(); err != nil {
+	for _, listener := range sockets {
+		if err := listener.Close(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -349,10 +349,10 @@ func runLifecycle(t *testing.T, stagger time.Duration) {
 					return false
 				}
 				// Two instances, each with one recording or two alert series.
-				for _, n := range bounds.evaluations {
-					rows += 2 * n
+				for _, count := range bounds.evaluations {
+					rows += 2 * count
 					if rule == "ProbeDown" {
-						rows += 2 * n
+						rows += 2 * count
 					}
 				}
 			}
@@ -364,8 +364,8 @@ func runLifecycle(t *testing.T, stagger time.Duration) {
 		return time.Since(tick) < 1500*time.Millisecond
 	})
 	var stopped sync.WaitGroup
-	for _, a := range alerts {
-		stopped.Go(func() { a.stop(t) })
+	for _, evaluator := range alerts {
+		stopped.Go(func() { evaluator.stop(t) })
 	}
 	stopped.Wait()
 	// Startup evaluates the current tick. Wait for the next one
@@ -394,11 +394,11 @@ func runLifecycle(t *testing.T, stagger time.Duration) {
 				t.Fatal(err)
 			}
 			instances := map[string]bool{}
-			for _, a := range response.Data.Alerts {
-				if !a.Restored || a.ActiveAt.Unix() != begin || a.State != "pending" {
+			for _, alert := range response.Data.Alerts {
+				if !alert.Restored || alert.ActiveAt.Unix() != begin || alert.State != "pending" {
 					return false
 				}
-				instances[a.Labels["instance"]] = true
+				instances[alert.Labels["instance"]] = true
 			}
 			return instances["a"] && instances["b"]
 		})
@@ -415,8 +415,8 @@ func runLifecycle(t *testing.T, stagger time.Duration) {
 		after := ruleHistory(t, addr, begin, fire, end)
 		for rule, gap := range gaps[j] {
 			gap.firstAfter = after[rule].firstAfter
-			for at, n := range after[rule].evaluations {
-				gap.evaluations[at] = n
+			for at, count := range after[rule].evaluations {
+				gap.evaluations[at] = count
 			}
 			if j == 1 && gap.firstAfter > gaps[0][rule].firstAfter {
 				staggerObserved = true
@@ -428,8 +428,8 @@ func runLifecycle(t *testing.T, stagger time.Duration) {
 		}
 		t.Logf("%s evaluation bounds: %v", stores[j], gaps[j])
 	}
-	for _, a := range alerts {
-		a.stop(t)
+	for _, evaluator := range alerts {
+		evaluator.stop(t)
 	}
 	for _, store := range stores {
 		empty := map[string]string{}

@@ -24,28 +24,28 @@ import (
 
 func singleSlot(t *testing.T, consume func(context.Context, pmetric.Metrics) error) (*input, []byte) {
 	t.Helper()
-	f := NewFactory()
-	cfg := f.CreateDefaultConfig().(*Config)
+	factory := NewFactory()
+	cfg := factory.CreateDefaultConfig().(*Config)
 	cfg.NetAddr.Endpoint = "127.0.0.1:0"
 	cfg.MaxConcurrentRequests = 1
 	next, err := consumer.NewMetrics(consume)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rc, err := f.CreateMetrics(t.Context(), receivertest.NewNopSettings(f.Type()), cfg, next)
+	rc, err := factory.CreateMetrics(t.Context(), receivertest.NewNopSettings(factory.Type()), cfg, next)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wr := prompb.WriteRequest{Timeseries: []prompb.TimeSeries{{Labels: []prompb.Label{{Name: "__name__", Value: "probe"}}, Samples: []prompb.Sample{{Value: 1}}}}}
-	b, err := wr.Marshal()
+	writeReq := prompb.WriteRequest{Timeseries: []prompb.TimeSeries{{Labels: []prompb.Label{{Name: "__name__", Value: "probe"}}, Samples: []prompb.Sample{{Value: 1}}}}}
+	body, err := writeReq.Marshal()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return rc.(*input), snappy.Encode(nil, b)
+	return rc.(*input), snappy.Encode(nil, body)
 }
 
-func request(ctx context.Context, endpoint string, b io.Reader) *http.Request {
-	r, err := http.NewRequestWithContext(ctx, "POST", endpoint+"/api/v1/write", b)
+func request(ctx context.Context, endpoint string, body io.Reader) *http.Request {
+	r, err := http.NewRequestWithContext(ctx, "POST", endpoint+"/api/v1/write", body)
 	if err != nil {
 		panic(err)
 	}
@@ -59,10 +59,10 @@ func TestConcurrentLimit(t *testing.T) {
 	if cfg.MaxConcurrentRequests != 4 {
 		t.Fatal("unexpected default")
 	}
-	for _, n := range []int{-1, 0, 1025} {
-		cfg.MaxConcurrentRequests = n
+	for _, limit := range []int{-1, 0, 1025} {
+		cfg.MaxConcurrentRequests = limit
 		if cfg.Validate() == nil {
-			t.Fatalf("accepted %d slots", n)
+			t.Fatalf("accepted %d slots", limit)
 		}
 	}
 
@@ -171,7 +171,7 @@ func TestOverloadBeforeUploadCompletes(t *testing.T) {
 func TestShutdownDrainsWrite(t *testing.T) {
 	release := make(chan struct{})
 	entered := make(chan struct{})
-	in, b := singleSlot(t, func(ctx context.Context, _ pmetric.Metrics) error {
+	in, body := singleSlot(t, func(ctx context.Context, _ pmetric.Metrics) error {
 		close(entered)
 		select {
 		case <-release:
@@ -192,7 +192,7 @@ func TestShutdownDrainsWrite(t *testing.T) {
 	defer unblock()
 	done := make(chan error, 1)
 	go func() {
-		res, err := http.DefaultClient.Do(request(t.Context(), "http://"+in.endpoint, bytes.NewReader(b)))
+		res, err := http.DefaultClient.Do(request(t.Context(), "http://"+in.endpoint, bytes.NewReader(body)))
 		if err == nil {
 			err = res.Body.Close()
 			if res.StatusCode != 204 {
