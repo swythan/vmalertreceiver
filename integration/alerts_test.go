@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -215,6 +216,11 @@ func eventually(t *testing.T, until int64, desc string, check func() bool) {
 }
 
 func TestAlertRoundTrip(t *testing.T) {
+	t.Run("normal", func(t *testing.T) { runLifecycle(t, 0) })
+	t.Run("staggered", func(t *testing.T) { runLifecycle(t, 2200*time.Millisecond) })
+}
+
+func runLifecycle(t *testing.T, stagger time.Duration) {
 	work, err := os.MkdirTemp("", "vmalert-alerts-")
 	if err != nil {
 		t.Fatal(err)
@@ -270,6 +276,7 @@ func TestAlertRoundTrip(t *testing.T) {
 	rules := fmt.Sprintf(`groups:
 - name: lifecycle
   interval: 2s
+  eval_offset: 0s
   rules:
   - alert: ProbeDown
     for: 16s
@@ -289,7 +296,7 @@ func TestAlertRoundTrip(t *testing.T) {
 	writes := []string{stores[0], "http://" + collector}
 	launch := func(j, iteration int) *server {
 		return start(t, "vmalert-prod", filepath.Join(work, fmt.Sprintf("alert%d-%d.log", j, iteration)), addrs[3+j],
-			"-httpListenAddr="+addrs[3+j], "-rule="+rulePath, "-datasource.url="+stores[j], "-remoteRead.url="+stores[j], "-remoteWrite.url="+writes[j], "-notifier.blackhole", "-rule.evalDelay=2s", "-remoteWrite.flushInterval=100ms")
+			"-httpListenAddr="+addrs[3+j], "-rule="+rulePath, "-datasource.url="+stores[j], "-remoteRead.url="+stores[j], "-remoteWrite.url="+writes[j], "-notifier.blackhole", "-remoteWrite.concurrency=1", "-remoteWrite.flushInterval=100ms")
 	}
 	alerts := []*server{launch(0, 0), launch(1, 0)}
 	both := map[string]string{"a": "1", "b": "1"}
@@ -302,10 +309,34 @@ func TestAlertRoundTrip(t *testing.T) {
 			return reflect.DeepEqual(query(t, store, "ALERTS_FOR_STATE", begin), states) && reflect.DeepEqual(query(t, store, `ALERTS{alertstate="pending"}`, begin), both)
 		})
 	}
+	// Use the producers' evaluation history, independent of either write path.
+	var gaps [2]map[string]restartGap
+	eventually(t, begin+10, "both evaluators to finish the same pending tick", func() bool {
+		tick := time.Now().Truncate(2 * time.Second)
+		// Each pending evaluation writes three series for each instance.
+		want := fmt.Sprintf("vmalert_remotewrite_sent_rows_total %d", 6*((tick.Unix()-begin)/2+1))
+		for j, addr := range addrs[3:] {
+			if !strings.Contains(string(get(t, "http://"+addr+"/metrics")), "\n"+want+"\n") {
+				return false
+			}
+			gaps[j] = ruleHistory(t, addr, begin, fire)
+			for _, bounds := range gaps[j] {
+				if bounds.lastBefore != tick.Unix() {
+					return false
+				}
+			}
+		}
+		return time.Since(tick) < 1500*time.Millisecond
+	})
+	var stopped sync.WaitGroup
 	for _, a := range alerts {
-		a.stop()
+		stopped.Go(a.stop)
 	}
+	stopped.Wait()
 	for j := range stores {
+		if j == 1 && stagger > 0 {
+			time.Sleep(stagger)
+		}
 		alerts[j] = launch(j, 1)
 	}
 	for j, addr := range addrs[3:] {
@@ -340,6 +371,17 @@ func TestAlertRoundTrip(t *testing.T) {
 			return reflect.DeepEqual(query(t, store, "stale_samples_over_time(live:probe[2s])", end), both) && reflect.DeepEqual(query(t, store, "stale_samples_over_time(ALERTS_FOR_STATE[2s])", end), both)
 		})
 	}
+	for j, addr := range addrs[3:] {
+		after := ruleHistory(t, addr, begin, fire)
+		for rule, gap := range gaps[j] {
+			gap.firstAfter = after[rule].firstAfter
+			if gap.lastBefore < begin || gap.firstAfter <= gap.lastBefore || gap.firstAfter >= fire {
+				t.Fatalf("invalid restart bounds for %s on %s: %+v", rule, addr, gap)
+			}
+			gaps[j][rule] = gap
+		}
+		t.Logf("%s evaluation bounds: %v", stores[j], gaps[j])
+	}
 	for _, a := range alerts {
 		a.stop()
 	}
@@ -367,8 +409,11 @@ func TestAlertRoundTrip(t *testing.T) {
 		checkQuery(t, store, "stale_samples_over_time(nan_probe[5s])", begin-60, map[string]string{"ordinary": "0", "stale": "1"})
 	}
 	baseline, actual := export(t, stores[0]), export(t, stores[1])
-	if len(baseline) == 0 || !reflect.DeepEqual(baseline, actual) {
-		t.Fatalf("stored samples differ: direct %v via %v", baseline, actual)
+	if stagger > 0 && reflect.DeepEqual(gaps[0], gaps[1]) {
+		t.Fatal("stagger did not cross an evaluation boundary")
 	}
-	t.Logf("matched %d stored samples", len(actual))
+	if err := compareSamples(baseline, actual, gaps, begin); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("verified %d direct and %d Collector samples", len(baseline), len(actual))
 }

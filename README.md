@@ -166,7 +166,7 @@ The test uses fresh storage and dynamically chosen loopback ports. It starts
 one vmalert and VictoriaMetrics pair for direct writes and another pair for
 writes through the Collector and OTLP. Both evaluate the same time-limited
 rule for two instances at two-second intervals. Notifications go to vmalert's
-blackhole notifier. Allow about 35 seconds on an idle machine.
+blackhole notifier. Allow about 75 seconds for the two runs on an idle machine.
 
 After both stores show pending alerts, the test restarts both evaluators.
 It checks the restored flag and original activation time via the vmalert API,
@@ -177,6 +177,18 @@ write injects ordinary and stale NaNs explicitly because instant queries
 filter ordinary NaNs. Only the stale marker should end the previous value's
 visibility. The test compares exported labels, timestamps and values across
 both paths after applying the scoped relabeling rule on the OTLP side.
+
+Both evaluators align to the same two-second clock and finish sending the
+same pending evaluation before shutdown. The normal case restarts both
+evaluators together. The staggered case delays
+the second launch by 2.2 seconds to cross a two-second evaluation boundary.
+For each rule, the test reads the evaluation timestamps from vmalert's rule
+API before shutdown and after restart. Only ticks strictly between those
+evaluations qualify as missed. At such ticks the comparison allows exactly
+the pending samples that the stopped rule would have repeated for both
+instances. All other stored samples must match, including the boundary ticks,
+stale markers and activation times. A regression test removes individual
+samples to verify the comparison still detects losses.
 
 Set `COLLECTOR` to an absolute binary path to override the default. The test
 stops its child processes and keeps the logged temporary directory on failure.
