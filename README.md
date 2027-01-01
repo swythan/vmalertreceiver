@@ -91,10 +91,58 @@ queues and other pipelines also use memory. These counts are per receiver
 instance. Budget for all instances in the process and measure peak memory
 with representative batches before increasing concurrency.
 
-For example, 1,000 replay samples sharing 100 ordinary labels use 100,000
-attributes. Size these limits for the largest replay batch. Exceeding a
-limit rejects the whole request with HTTP 413. vmalert treats this as a
-permanent failure, so monitor rejected writes when tuning batch sizes.
+### Sizing vmalert replay batches
+
+**HTTP 413 rejects the entire write.** vmalert treats this as a permanent
+failure and can discard the batch. Check rejected requests and vmalert's
+`vmalert_remotewrite_dropped_rows_total` during replay. After a rejection,
+identify the affected window and replay it with smaller batches.
+
+Two vmalert settings control different parts of the calculation. In v1.159.0,
+
+- `-remoteWrite.maxBatchSize` defaults to 10,000 **series entries** per flush.
+  Each entry can contain many samples. A timed flush can send a smaller batch.
+- `-replay.maxDatapointsPerQuery` defaults to 1,000. vmalert multiplies this
+  number by the group interval to choose each range query's duration. For a
+  dense recording rule at the group interval, budget for **one extra sample
+  per series** because the query can include both endpoints. Check the actual
+  output for your datasource and rules, especially alert state transitions.
+
+For a conservative estimate, multiply the maximum entries per batch by the
+largest samples per entry. Keep that result below `max_points`. Multiply it
+by the largest non-name label count for `max_attributes`, and separately by
+the largest sum of non-name label key and value lengths in UTF-8 bytes for
+`max_attribute_bytes`. Check `max_labels_per_series` including `__name__`
+on each entry. Include all labels added by vmalert. If a single series has
+too many labels, reducing either batch setting leaves that count unchanged.
+
+For example, start a recording-rule replay with these additional flags
+
+```sh
+-remoteWrite.maxBatchSize=100 -replay.maxDatapointsPerQuery=100
+```
+
+With ten ordinary labels totaling at most 400 bytes per series, a full
+batch of 100 entries with 101 samples each consumes these budgets.
+
+| Limit | Example | Receiver default |
+| --- | ---: | ---: |
+| Points | 10,100 | 100,000 |
+| Labels per series | 11 | 128 |
+| Attributes | 101,000 | 500,000 |
+| Attribute bytes | 4,040,000 | 33,554,432 |
+
+Check compressed and decoded protobuf sizes independently against
+`max_request_body_size` (32 MiB each by default). The wire format stores
+labels once per entry. In a WSL replay with 105 input series, a one-minute
+interval and a 205-minute window, the largest full request had 10,100 points,
+101,000 attributes and 197,895 decoded bytes. Its labels used at most 74 bytes
+per point. Compression and encoded size vary with data, so measure a trial
+batch and leave headroom for longer labels and additional series. Reduce the
+series batch size first for wide results and shorten the replay query window
+when even a single series has too many samples.
+
+### HTTP responses
 
 A successful write returns 204. Transient downstream failures return 503.
 Invalid series and permanent pipeline failures return 422. Malformed payloads
