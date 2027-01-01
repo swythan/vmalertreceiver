@@ -7,6 +7,22 @@ run:
 
 linters:
   default: standard
+  enable:
+    - varnamelen
+  settings:
+    varnamelen:
+      min-name-length: 2
+      max-distance: 3
+      ignore-names:
+        - i
+        - j
+      ignore-decls:
+        - t *testing.T
+        - b *testing.B
+        - r *http.Request
+        - w http.ResponseWriter
+        - r io.Reader
+        - w io.Writer
 
 formatters:
   enable:
